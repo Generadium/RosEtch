@@ -223,6 +223,17 @@ be prompted to upload preprocessed maps taken previously by the MentorPi robot
 upon the application's start up. On the UI side, maps are stored and selectable
 from the `maps` directory.
 
+The selected map must correspond to the map currently
+used by the MentorPi's navigation and localization
+system.
+Before navigation is permitted, the bridge shall
+verify that the selected map is consistent with
+the robot's active navigation map and that a valid,
+current robot pose is available in the `map` frame.
+If these conditions cannot be verified, navigation
+shall remain disabled and the user shall be notified.
+The UI shall not assume the robot's position when
+valid localization information is unavailable.
 
 To obtain current robot information, the bridge
 shall use the relevant ROS 2 interfaces provided
@@ -258,7 +269,8 @@ tool of choice (mouse, pen, etc.) The path is overlayed on the map displayed on
 the user interface as a red line. After the user has finished drawing the path
 and it has been deemed valid (not out of bounds, etc.), the user can then press
 Start for the robot to begin traversal. During this process, the user's drawn
-path is sent from the UI portion of the application to the bridge node.
+path is converted into a list of map coordinates and this list
+ is sent from the UI portion of the application to the bridge node.
 
 When the active `NavigateThroughPoses` action returns
 a successful terminal result, the bridge shall notify
@@ -414,7 +426,7 @@ the bridge shall enter `FAILED`.
   Trigger: Bridge abruptly stops receiving messages from robot's publisher nodes
   without Stop request from UI.
 
-  Message: "ERROR-03: Connection lost with server. Reestablish connection to
+  Message: "ERROR-02: Connection lost with server. Reestablish connection to
   continue sending commands / retreiving telemetry data."
 
   Recovery: Confirmed reception of odometry, imu, map, and navigation data from
@@ -429,7 +441,7 @@ the bridge shall enter `FAILED`.
   `ACTIVE`, indicating it is not moving and not able to move. If both conditions
   are confirmed, the robot is deemed upturned.
 
-  Message: "ERROR - 04: Robot is upturned, reset robot and press Start to
+  Message: "ERROR - 03: Robot is upturned, reset robot and press Start to
   continue navigating."
 
   Recovery: Bridge confirms robot is moving by confirming a +0 m/s message
