@@ -22,7 +22,7 @@ well. The language of implementation is Python.
 
 ---
 
-> In order to function, RosEtch requires the following dependencies:
+In order to function, RosEtch requires the following dependencies:
 
 > ROS 2 Humble (install within Docker)
 
@@ -90,7 +90,7 @@ In order to implement RosEtch, the software architecture consists of:
   The bridge receives an ordered sequence of map-frame
   route coordinates from the UI. It validates these
   coordinates, generates navigation poses, and submits
-  a `NavigateThroughPoses` action goal to Nav2.
+  a `NavigateThroughPoses` action goal to the robot's Nav2 system.
 
   The bridge also receives robot location, mapping,
   navigation feedback, and task results from ROS 2
@@ -118,15 +118,10 @@ localization capabilities, receiving data from the robot via the bridge node
 which translates the robot's data into an interpretable and readable format for
 the UI.
 
-The RosEtch user interface shall be implemented as a resizable PyQt5 desktop
+The RosEtch user interface shall be implemented as a PyQt5 desktop
 window. The application shall use the following initial window specifications:
 
-* Preferred dimensions: 1200 × 700 logical pixels.
-* Minimum supported dimensions: 960 × 600 logical pixels.
-* Maximum dimensions: Limited by the available display area, with support for
-  maximizing the window.
-* Resizing: The user shall be permitted to manually resize the application
-  window.
+* Dimensions: 1200 × 700 logical pixels.
 
 Upon startup, the application shall determine the available desktop display area
 and adjust its initial window dimensions if the preferred dimensions exceed the
@@ -141,17 +136,6 @@ Control panel: Occupying the remaining width, this area shall contain the
 Start, Stop, and Reset buttons, along with robot navigation status and 
 relevant notifications.
 ```
-
-The map display shall resize proportionally with the application window while
-preserving its original aspect ratio. Map content shall not be distorted by
-changes in window dimensions.
-
-The application shall support zooming and panning within the map display.
-Transformations applied to the displayed map shall be accounted for when
-converting user-drawn screen coordinates into ROS map-frame coordinates.
-
-The Start, Stop, and Reset buttons shall remain accessible at all supported
-window dimensions.
 
 The application shall not modify the operating system's display resolution.
 
@@ -191,21 +175,21 @@ measured in meters in the ROS `map` reference frame.
 
 This conversion shall account for the selected
 occupancy grid's resolution, dimensions, origin,
-and orientation, as well as the displayed map's
-current scaling, zoom, and pan transformations.
+and orientation.
 
-The UI shall transmit the resulting ordered
+The UI transmits the resulting ordered
 map-frame coordinates to the bridge. The bridge shall validate the received coordinates
 and convert them into an ordered collection of
-`geometry_msgs/msg/PoseStamped` messages.
+`geometry_msgs/msg/PoseStamped` messages. In order to do this, the bridge takes into account
+the scaling of both the displayed map on the UI and the map utlized by the MentorPi's obstacle detection program.
 
-Each pose shall contain a header identifying the
+
+Each pose contains a header identifying the
 `map` coordinate frame, a position measured in
-meters, and a valid orientation quaternion.
-
-The bridge shall submit the collection through
-the `nav2_msgs/action/NavigateThroughPoses`
-action interface.
+meters, and a valid orientation quaternion. The poses are ordered in sequence and in the 
+same order as the coordinate set received from the UI. These poses function in the same way
+that waypoints function in the robot's `navigation` package, meaning that the robot interprets
+each pose as a waypoint to be navigated toward.
 
 Waypoint generation shall preserve route order,
 significant changes in direction, and the final
@@ -216,12 +200,25 @@ the already loaded path (the robot has its own wireless network for remote
 connection.) However, if connection is lost, the user can no longer send
 commands or receive data until connection is reestablished.
 
+The bridge submits the collection through
+the `nav2_msgs/action/NavigateThroughPoses`
+action interface. This is done by communicating the translated coordinate-waypoint set to
+the robot's Nav2 `/bt_navigator` action server which is active whilst the robot is in navigation mode. 
+This action cannot be completed without the robot being turned on and in navigation mode.
+Once the coordinate set is precipitated to the server, the robot's own navigation modules 
+then take over until further commands from the UI are received or until the robot's goal is
+reached.
+
+It should also be noted that if the starting point of the user's drawn path is not located
+at the initial position of the robot, then the bridge will automatically append a coordinate point to the front of the list (the first element). This allows the robot to be able to proceed to the starting point of the path from anywhere in the environment, provided that the path to the starting point is navigable.
+
 #### 5.2 Mapping and Navigating
 
 Due to the architecture of MentorPi's obstacle avoidance application, users will
 be prompted to upload preprocessed maps taken previously by the MentorPi robot
 upon the application's start up. On the UI side, maps are stored and selectable
-from the `maps` directory.
+from the `maps` directory which corresponds to a `maps` directory within the robot's own
+ROS 2 container.
 
 The selected map must correspond to the map currently
 used by the MentorPi's navigation and localization
