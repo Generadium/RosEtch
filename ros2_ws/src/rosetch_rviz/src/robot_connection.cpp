@@ -1,0 +1,293 @@
+#include "rosetch_rviz/robot_connection.hpp"
+
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonParseError>
+#include <QRegularExpression>
+#include <stdexcept>
+#include <utility>
+
+namespace rosetch_rviz {
+namespace {
+QStringList strings(const QJsonValue &v, const QStringList &fallback) {
+  if (v.isUndefined())
+    return fallback;
+  if (!v.isArray() || v.toArray().isEmpty())
+    throw std::runtime_error(
+        "Expected a nonempty string array in deployment configuration.");
+  QStringList values;
+  for (const auto &item : v.toArray()) {
+    if (!item.isString() || item.toString().isEmpty())
+      throw std::runtime_error("Invalid deployment string array.");
+    values.append(item.toString());
+  }
+  return values;
+}
+QString string(const QJsonObject &o, const char *key, const QString &fallback) {
+  if (!o.contains(key))
+    return fallback;
+  if (!o[key].isString() || o[key].toString().isEmpty())
+    throw std::runtime_error("Invalid deployment string.");
+  return o[key].toString();
+}
+bool boolean(const QJsonObject &o, const char *key, bool fallback) {
+  if (!o.contains(key))
+    return fallback;
+  if (!o[key].isBool())
+    throw std::runtime_error(
+        "Expected a JSON boolean in deployment configuration.");
+  return o[key].toBool();
+}
+int integer(const QJsonObject &o, const char *key, int fallback) {
+  if (!o.contains(key))
+    return fallback;
+  if (!o[key].isDouble() || o[key].toDouble() != o[key].toInt(-1))
+    throw std::runtime_error(
+        "Expected a JSON integer in deployment configuration.");
+  return o[key].toInt();
+}
+} // namespace
+
+Deployment Deployment::load() {
+  const QString path = qEnvironmentVariable("ROSETCH_CONFIG");
+  if (path.isEmpty())
+    throw std::runtime_error("Set ROSETCH_CONFIG to your workstation "
+                             "deployment JSON file, then reload RViz.");
+  QFile file(path);
+  if (!file.open(QIODevice::ReadOnly))
+    throw std::runtime_error("Cannot open ROSETCH_CONFIG.");
+  QJsonParseError error;
+  const auto doc = QJsonDocument::fromJson(file.readAll(), &error);
+  if (error.error != QJsonParseError::NoError || !doc.isObject())
+    throw std::runtime_error("Invalid deployment JSON.");
+  const auto o = doc.object();
+  Deployment d;
+  d.host = string(o, "ssh_endpoint", "");
+  // Endpoint is an SSH target, never an SSH option or an arbitrary shell
+  // command.
+  if (!QRegularExpression("^(?:[A-Za-z0-9_.-]+@)?[A-Za-z0-9][A-Za-z0-9_.:-]*$")
+           .match(d.host)
+           .hasMatch())
+    throw std::runtime_error(
+        "Set a valid ssh_endpoint (user@host or SSH config alias).");
+  d.port = integer(o, "ssh_port", 22);
+  d.identity_file = o.value("ssh_identity_file").toString();
+  d.container_exec = strings(o.value("container_exec"), d.container_exec);
+  d.container = string(o, "container", d.container);
+  d.setup_files = strings(o.value("setup_files"), d.setup_files);
+  d.need_compile = boolean(o, "need_compile", false);
+  d.stop_in_container = boolean(o, "stop_in_container", false);
+  d.ros_domain = integer(o, "ros_domain_id", 0);
+  if (o.contains("remote_environment")) {
+    if (!o["remote_environment"].isObject())
+      throw std::runtime_error("remote_environment must be an object.");
+    d.remote_environment = o["remote_environment"].toObject();
+    const QStringList allowed{"ROS_LOCALHOST_ONLY",
+                              "ROS_DISCOVERY_SERVER",
+                              "RMW_IMPLEMENTATION",
+                              "CYCLONEDDS_URI",
+                              "FASTRTPS_DEFAULT_PROFILES_FILE",
+                              "ROS_AUTOMATIC_DISCOVERY_RANGE",
+                              "ROS_STATIC_PEERS"};
+    for (auto it = d.remote_environment.begin();
+         it != d.remote_environment.end(); ++it)
+      if (!allowed.contains(it.key()) || !it.value().isString())
+        throw std::runtime_error("remote_environment must contain supported "
+                                 "DDS setting names and string values.");
+  }
+  bool domain_ok = true;
+  const auto domain_env = qEnvironmentVariable("ROS_DOMAIN_ID", "0");
+  const int domain = domain_env.toInt(&domain_ok);
+  if (!domain_ok || domain != d.ros_domain || d.ros_domain < 0 ||
+      d.ros_domain > 232 || d.port < 1 || d.port > 65535)
+    throw std::runtime_error("Check ssh_port and ROS_DOMAIN_ID; the "
+                             "workstation and deployment domains must match.");
+  d.map_frame = string(o, "map_frame", d.map_frame);
+  d.base_frame = string(o, "base_frame", d.base_frame);
+  d.map_topic = string(o, "map_topic", d.map_topic);
+  d.marker_topic = string(o, "marker_topic", d.marker_topic);
+  d.amcl_topic = string(o, "amcl_pose_topic", d.amcl_topic);
+  d.initial_pose_topic = string(o, "initial_pose_topic", d.initial_pose_topic);
+  d.action = string(o, "navigation_action", d.action);
+  d.map_parameters = string(o, "map_parameters_service", d.map_parameters);
+  d.lifecycle_services =
+      strings(o.value("lifecycle_services"), d.lifecycle_services);
+  if (d.lifecycle_services.size() != 3)
+    throw std::runtime_error(
+        "lifecycle_services must list BT Navigator, AMCL, then map server.");
+  d.tf_topic = string(o, "tf_topic", d.tf_topic);
+  d.tf_static_topic = string(o, "tf_static_topic", d.tf_static_topic);
+  QStringList names{d.map_topic,          d.marker_topic,   d.amcl_topic,
+                    d.initial_pose_topic, d.action,         d.map_parameters,
+                    d.tf_topic,           d.tf_static_topic};
+  names.append(d.lifecycle_services);
+  for (const auto &name : names)
+    if (!name.startsWith('/'))
+      throw std::runtime_error(
+          "ROS interface names must be fully resolved absolute names.");
+  return d;
+}
+
+RobotConnection::RobotConnection(Deployment deployment, QObject *parent)
+    : QObject(parent), deployment_(std::move(deployment)) {
+  timeout_.setSingleShot(true);
+  connect(&timeout_, &QTimer::timeout, this, [this] {
+    timed_out_ = true;
+    if (process_)
+      process_->kill();
+  });
+}
+QString RobotConnection::quote(const QString &value) {
+  QString escaped = value;
+  escaped.replace("'", "'\"'\"'");
+  return "'" + escaped + "'";
+}
+QString RobotConnection::environment() const {
+  QString result = "set -e; ";
+  for (const auto &setup : deployment_.setup_files)
+    result += "source " + quote(setup) + "; ";
+  for (auto it = deployment_.remote_environment.begin();
+       it != deployment_.remote_environment.end(); ++it)
+    result += "export " + it.key() + "=" + quote(it.value().toString()) + "; ";
+  result += "export ROS_DOMAIN_ID=" + QString::number(deployment_.ros_domain) +
+            " need_compile=" + (deployment_.need_compile ? "True" : "False") +
+            "; ";
+  return result;
+}
+QString RobotConnection::containerCommand(const QString &script,
+                                          bool detached) const {
+  QStringList command;
+  for (const auto &part : deployment_.container_exec)
+    command.append(quote(part));
+  if (detached)
+    command.append("-d");
+  command.append(quote(deployment_.container));
+  command.append("bash -lc " + quote(script));
+  return command.join(' ');
+}
+void RobotConnection::run(Operation operation, const QString &command) {
+  if (process_)
+    return;
+  operation_ = operation;
+  timed_out_ = false;
+  process_ = new QProcess(this);
+  QStringList args{"-o", "BatchMode=yes",
+                   "-o", "ConnectTimeout=5",
+                   "-o", "StrictHostKeyChecking=yes",
+                   "-p", QString::number(deployment_.port)};
+  if (!deployment_.identity_file.isEmpty())
+    args << "-i" << deployment_.identity_file;
+  args << deployment_.host << command;
+  connect(process_,
+          QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+          &RobotConnection::finished);
+  connect(process_, &QProcess::errorOccurred, this,
+          [this](QProcess::ProcessError error) {
+            if (error == QProcess::FailedToStart)
+              finished(-1, QProcess::CrashExit);
+          });
+  timeout_.start(15000);
+  process_->start("ssh", args, QIODevice::ReadOnly);
+}
+void RobotConnection::initialize() {
+  Q_EMIT statusChanged("Connecting to robot; running existing stop_ros.sh…");
+  const QString stop = "bash \"$HOME/stop_ros.sh\"";
+  run(Operation::Stop, deployment_.stop_in_container
+                           ? containerCommand(environment() + stop)
+                           : stop);
+}
+void RobotConnection::discover() {
+  Q_EMIT statusChanged("Robot reachable. Discovering saved trinary maps…");
+  // Runs in memory in the EXISTING container. Uses the launch file's directory
+  // rule.
+  const QString script = R"PY(import json, os, pathlib
+import yaml
+if os.environ.get('need_compile') == 'True':
+    from ament_index_python.packages import get_package_share_directory
+    directory = pathlib.Path(get_package_share_directory('slam')) / 'maps'
+else:
+    directory = pathlib.Path('/home/ubuntu/ros2_ws/src/slam/maps')
+if not directory.is_dir():
+    raise RuntimeError('Robot map directory does not exist: ' + str(directory))
+maps = []
+for path in sorted(directory.glob('*.yaml')):
+    try:
+        data = yaml.safe_load(path.read_text())
+        if not isinstance(data, dict) or data.get('mode') != 'trinary':
+            continue
+        image = path.parent / data['image']
+        if image.suffix.lower() != '.pgm' or not image.is_file():
+            continue
+        with image.open('rb') as stream:
+            if stream.read(2) not in (b'P5', b'P2'):
+                continue
+        maps.append({'name': path.stem, 'yaml_path': str(path.absolute())})
+    except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError):
+        continue
+print('ROSETCH_MAPS=' + json.dumps(maps))
+)PY";
+  run(Operation::Discover,
+      containerCommand(environment() + "python3 -c " + quote(script)));
+}
+void RobotConnection::startNavigation(const SavedMap &map) {
+  // Docker's detached exec keeps ros2 launch alive when the initiating SSH
+  // exits.
+  const QString script = environment() +
+                         "exec ros2 launch navigation navigation.launch.py " +
+                         quote("map:=" + map.name) +
+                         " </dev/null >/tmp/rosetch_navigation.log 2>&1";
+  Q_EMIT statusChanged(
+      "Navigation startup requested. Waiting for ROS readiness…");
+  run(Operation::Start, containerCommand(script, true));
+}
+void RobotConnection::finished(int code, QProcess::ExitStatus status) {
+  if (!process_)
+    return;
+  timeout_.stop();
+  const auto output = process_->readAllStandardOutput();
+  const auto errors = process_->readAllStandardError();
+  process_->deleteLater();
+  process_ = nullptr;
+  const bool success =
+      !timed_out_ && code == 0 && status == QProcess::NormalExit;
+  if (!success) {
+    Q_EMIT statusChanged("SSH operation failed: " +
+                         (timed_out_ ? QString("deadline exceeded")
+                                     : QString::fromUtf8(errors).left(600)));
+    if (operation_ == Operation::Start)
+      Q_EMIT startupFinished(false);
+    return;
+  }
+  if (operation_ == Operation::Stop) {
+    discover();
+    return;
+  }
+  if (operation_ == Operation::Start) {
+    Q_EMIT startupFinished(true);
+    return;
+  }
+  bool parsed = false;
+  for (const auto &line : output.split('\n')) {
+    if (!line.startsWith("ROSETCH_MAPS="))
+      continue;
+    QJsonParseError error;
+    const auto doc = QJsonDocument::fromJson(line.mid(13), &error);
+    if (error.error != QJsonParseError::NoError || !doc.isArray())
+      continue;
+    parsed = true;
+    for (const auto &entry : doc.array()) {
+      const auto object = entry.toObject();
+      auto name = object.value("name").toString(),
+           path = object.value("yaml_path").toString();
+      if (!name.isEmpty() && !name.contains('/') && !name.contains(QChar(0)) &&
+          path.startsWith('/'))
+        maps_.push_back({name, path});
+    }
+  }
+  Q_EMIT mapsChanged();
+  Q_EMIT statusChanged(!parsed         ? "Map discovery returned invalid data."
+                       : maps_.empty() ? "No supported saved maps found."
+                                       : "Robot reachable. Select a map.");
+}
+} // namespace rosetch_rviz
