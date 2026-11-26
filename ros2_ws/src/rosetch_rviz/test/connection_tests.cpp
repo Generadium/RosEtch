@@ -1,4 +1,5 @@
 #include "rosetch_rviz/robot_connection.hpp"
+#include "fake_ssh_worker.hpp"
 #include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QFile>
@@ -47,7 +48,7 @@ protected:
     qputenv("ROSETCH_TEST_LOG",
             (temporary.path() + "/commands.jsonl").toUtf8());
     write(temporary.path() + "/deployment.json",
-          R"({"ssh_endpoint":"ubuntu@robot", "ros_domain_id":7})");
+          R"({"ssh_endpoint":"ubuntu@robot", "ros_domain_id":7, "remote_environment":{"HOST":"robot_test","MASTER":"master_test","DEPTH_CAMERA_TYPE":"ascamera","MACHINE_TYPE":"MentorPi_Mecanum"}})");
     write(temporary.path() + "/ssh", R"PY(#!/usr/bin/python3
 import json, os, sys
 with open(os.environ['ROSETCH_TEST_LOG'], 'a') as stream:
@@ -68,6 +69,7 @@ if os.environ.get('ROSETCH_TEST_SSH_FAIL'):
     qputenv("ROSETCH_CONFIG", old_config);
     qputenv("ROS_DOMAIN_ID", old_domain);
     qunsetenv("ROSETCH_TEST_SSH_FAIL");
+    qunsetenv("ROSETCH_TEST_AUTH_FAIL");
     qunsetenv("ROSETCH_TEST_LOG");
   }
 };
@@ -90,17 +92,17 @@ TEST_F(ConnectionTest, MissingOrMalformedConfigurationFailsBeforeSSH) {
   EXPECT_THROW(Deployment::load(), std::runtime_error);
 }
 TEST_F(ConnectionTest,
-       StopsThenDiscoversAndLaunchesDetachedUsingSelectedBasename) {
-  RobotConnection connection(Deployment::load());
+       StartsContainerThenDiscoversAndLaunchesDetachedUsingSelectedBasename) {
+  RobotConnection connection(Deployment::load(), nullptr, new FakeSshWorker);
   bool discovered = false, started = false, launch_ok = false;
   QObject::connect(&connection, &RobotConnection::mapsChanged,
-                   [&] { discovered = true; });
+                   [&] { discovered = !connection.maps().empty(); });
   QObject::connect(&connection, &RobotConnection::startupFinished,
                    [&](bool ok) {
                      started = true;
                      launch_ok = ok;
                    });
-  connection.initialize();
+  connection.connectToRobot("robot", 22, "ubuntu", "test");
   ASSERT_TRUE(waitFor([&] { return discovered; }));
   ASSERT_EQ(connection.maps().size(), 1U);
   EXPECT_EQ(connection.maps()[0].name, "room");
@@ -111,14 +113,23 @@ TEST_F(ConnectionTest,
   ASSERT_TRUE(file.open(QIODevice::ReadOnly));
   auto lines = file.readAll().trimmed().split('\n');
   ASSERT_EQ(lines.size(), 3);
-  auto stop = QJsonDocument::fromJson(lines[0]).array();
-  EXPECT_TRUE(stop.last().toString().contains("stop_ros.sh"));
+  auto container = QJsonDocument::fromJson(lines[0]).array().last().toString();
+  EXPECT_TRUE(container.contains("inspect --format"));
+  EXPECT_TRUE(container.contains("'docker' start 'MentorPi'"));
   auto discovery = QJsonDocument::fromJson(lines[1]).array().last().toString();
   EXPECT_TRUE(discovery.contains("source"));
   EXPECT_TRUE(discovery.contains("need_compile=False"));
   EXPECT_TRUE(discovery.contains("python3 -c"));
   auto launch = QJsonDocument::fromJson(lines[2]).array().last().toString();
   EXPECT_TRUE(launch.contains("'docker' 'exec' -d 'MentorPi'"));
+  EXPECT_TRUE(launch.contains("export HOST="));
+  EXPECT_TRUE(launch.contains("robot_test"));
+  EXPECT_TRUE(launch.contains("export MASTER="));
+  EXPECT_TRUE(launch.contains("master_test"));
+  EXPECT_TRUE(launch.contains("export DEPTH_CAMERA_TYPE="));
+  EXPECT_TRUE(launch.contains("ascamera"));
+  EXPECT_TRUE(launch.contains("export MACHINE_TYPE="));
+  EXPECT_TRUE(launch.contains("MentorPi_Mecanum"));
   EXPECT_TRUE(launch.contains("map:=room"));
   EXPECT_TRUE(
       launch.contains("exec ros2 launch navigation navigation.launch.py"));
@@ -127,13 +138,34 @@ TEST_F(ConnectionTest,
 }
 TEST_F(ConnectionTest, SSHFailurePreventsDiscoveryAndReportsFailure) {
   qputenv("ROSETCH_TEST_SSH_FAIL", "1");
+  RobotConnection connection(Deployment::load(), nullptr, new FakeSshWorker);
+  QString status;
+  QObject::connect(&connection, &RobotConnection::statusChanged,
+                   [&](const QString &s) { status = s; });
+  connection.connectToRobot("robot", 22, "ubuntu", "test");
+  ASSERT_TRUE(
+      waitFor([&] { return status.startsWith("SSH operation failed:"); }));
+  EXPECT_TRUE(connection.maps().empty());
+}
+TEST_F(ConnectionTest, AuthenticationFailureDoesNotRunRemoteCommands) {
+  qputenv("ROSETCH_TEST_AUTH_FAIL", "1");
+  RobotConnection connection(Deployment::load(), nullptr, new FakeSshWorker);
+  QString status;
+  QObject::connect(&connection, &RobotConnection::statusChanged,
+                   [&](const QString &s) { status = s; });
+  EXPECT_FALSE(QFile::exists(temporary.path() + "/commands.jsonl"));
+  connection.connectToRobot("robot", 22, "ubuntu", "wrong");
+  ASSERT_TRUE(waitFor([&] { return status.contains("authentication failed"); }));
+  EXPECT_FALSE(QFile::exists(temporary.path() + "/commands.jsonl"));
+  EXPECT_TRUE(connection.maps().empty());
+}
+TEST_F(ConnectionTest, UnreachableHostReportsFailure) {
   RobotConnection connection(Deployment::load());
   QString status;
   QObject::connect(&connection, &RobotConnection::statusChanged,
                    [&](const QString &s) { status = s; });
-  connection.initialize();
-  ASSERT_TRUE(
-      waitFor([&] { return status.startsWith("SSH operation failed:"); }));
+  connection.connectToRobot("127.0.0.1", 1, "ubuntu", "unused");
+  ASSERT_TRUE(waitFor([&] { return status.startsWith("SSH connection failed:"); }));
   EXPECT_TRUE(connection.maps().empty());
 }
 TEST_F(ConnectionTest, ShellQuotePreservesMetacharactersAsLiteralData) {

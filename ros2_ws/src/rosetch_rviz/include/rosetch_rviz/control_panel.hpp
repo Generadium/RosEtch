@@ -5,6 +5,8 @@
 class QComboBox;
 class QLabel;
 class QPushButton;
+class QLineEdit;
+class QSpinBox;
 namespace rosetch_rviz {
 class NavigationClient;
 class ControlPanel : public rviz_common::Panel {
@@ -18,6 +20,11 @@ private:
   QComboBox *maps_;
   QLabel *status_;
   QPushButton *start_, *stop_, *reset_;
+  QLineEdit *host_;
+  QLineEdit *username_;
+  QLineEdit *password_;
+  QSpinBox *port_;
+  QPushButton *connect_;
   void refresh();
   void refreshMaps();
 };

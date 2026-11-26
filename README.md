@@ -24,7 +24,6 @@ colcon test --packages-select rosetch_rviz --event-handlers console_direct+
 colcon test-result --verbose
 cd ..
 ```
-
 ## Configure the deployment
 
 Copy `ros2_ws/src/rosetch_rviz/config/deployment.example.json` to
@@ -38,10 +37,12 @@ export ROSETCH_CONFIG="$PWD/deployment.local.json"
 export ROS_DOMAIN_ID=0
 ```
 
-* `ssh_endpoint`, `ssh_port`, and optional `ssh_identity_file` identify the robot.
-  SSH config aliases, agents, and keys are supported. Configure authentication
-  and verify the robot's host key beforehand. Connections use batch mode and
-  strict host-key checking; no passwords are stored in the application.
+* `ssh_endpoint` and `ssh_port` provide defaults for the RViz connection form.
+  Enter the Pi's username, address, port and password in the panel. The password
+  is not saved in the deployment file. Verify the Pi's host key first using
+  `ssh username@address` from the same workstation account that runs RViz;
+  the application rejects unknown and changed host keys. This sign-in uses
+  password authentication, not SSH keys or OpenSSH configuration aliases.
 * `container_exec` is the existing host-side Docker exec argument list (for
   example `["docker", "exec"]`, or `["sudo", "-n", "docker", "exec"]`).
   `container` defaults to `MentorPi`. This command must support Docker's `-d`
@@ -50,10 +51,8 @@ export ROS_DOMAIN_ID=0
   files, in source order. Set `need_compile` to the value used by the installed
   launch: `true` discovers `slam`'s package-share `maps` directory; `false` uses
   `/home/ubuntu/ros2_ws/src/slam/maps`.
-* Initialization runs the existing `~/stop_ros.sh` on the SSH host. If that
-  existing script resides inside the container, set `stop_in_container: true`.
-  Loading the plugins initiates this operation, so open RosEtch only when the
-  robot is available for a navigation session.
+* Connecting starts the configured container if necessary and discovers saved
+  maps. Existing robot processes continue running.
 * `ros_domain_id` must equal the workstation's `ROS_DOMAIN_ID` (unset means 0).
   Preserve the robot's existing DDS settings and configure the workstation's
   network/RMW discovery accordingly before running RViz. Both machines must
@@ -61,8 +60,10 @@ export ROS_DOMAIN_ID=0
   For ordinary LAN discovery use `ROS_LOCALHOST_ONLY=0`; deployments using a
   discovery server or Cyclone DDS profile need their matching environment/profile
   on the workstation. Any remote profile files must already exist on the robot.
-  Optional `remote_environment` entries can supply the existing runtime DDS
-  settings to the container command (for example `{"ROS_LOCALHOST_ONLY":"0"}`);
+  Optional `remote_environment` entries can supply existing runtime DDS
+  settings and the robot's `HOST`, `MASTER`, `DEPTH_CAMERA_TYPE`, and
+  `MACHINE_TYPE` launch variables to the container
+  command (for example `{"ROS_LOCALHOST_ONLY":"0"}`);
   they do not edit persistent robot configuration. The example's empty object
   inherits the robot's existing environment.
 * All topic/action/service names are resolved, absolute ROS names. The lifecycle
@@ -86,7 +87,9 @@ rviz2 -d "$(ros2 pkg prefix rosetch_rviz)/share/rosetch_rviz/config/rosetch.rviz
 
 Alternatively, add `rosetch_rviz/ControlPanel` through RViz's Panels menu and
 `rosetch_rviz/DrawingTool` through its Tools menu. Both share one in-process
-runtime and route. Keep both plugins loaded throughout an execution.
+runtime and route. Keep both plugins loaded throughout an execution. Enter the
+Pi's connection details in the panel and select **Connect to Pi** before
+selecting a map.
 
 1. Wait for saved map discovery and select a map. Selection locks for this
    session. Only trinary YAML maps referencing an existing PGM are listed.
@@ -154,5 +157,5 @@ ctest --test-dir build/core --output-on-failure
 Add `-DROSETCH_CONNECTION_TESTS=ON` for SSH/configuration tests. Qt5 is the default;
 `-DROSETCH_QT_MAJOR=6` allows development checks against a workstation with Qt6.
 The deployment target remains Humble/Qt5. Live hardware verification must confirm
-the robot's existing setup paths, stop script, map/AMCL topics, TF, lifecycle and
+the robot's existing setup paths, map/AMCL topics, TF, lifecycle and
 action names, DDS discovery, detached launch survival, and behavior-tree pruning.

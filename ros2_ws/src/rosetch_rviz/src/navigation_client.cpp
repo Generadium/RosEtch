@@ -2,6 +2,7 @@
 
 #include <QDir>
 #include <QMetaObject>
+#include <QDebug>
 #include <action_msgs/msg/goal_status.hpp>
 #include <cmath>
 #include <iomanip>
@@ -32,17 +33,17 @@ bool validPose(const Pose &p, const QString &frame) {
 }
 } // namespace
 
-std::shared_ptr<NavigationClient> NavigationClient::acquire() {
+std::shared_ptr<NavigationClient> NavigationClient::acquire(SshWorker *worker) {
   static std::weak_ptr<NavigationClient> shared;
   auto runtime = shared.lock();
   if (!runtime) {
-    runtime.reset(new NavigationClient);
+    runtime.reset(new NavigationClient(worker));
     shared = runtime;
   }
   return runtime;
 }
-NavigationClient::NavigationClient()
-    : deployment_(Deployment::load()), connection_(deployment_, this) {
+NavigationClient::NavigationClient(SshWorker *worker)
+    : deployment_(Deployment::load()), connection_(deployment_, this, worker) {
   auto options = rclcpp::NodeOptions().use_global_arguments(false);
   options.parameter_overrides({rclcpp::Parameter("use_sim_time", false)});
   options.arguments(
@@ -129,7 +130,7 @@ NavigationClient::NavigationClient()
     }
   });
   timer_.start(100);
-  QTimer::singleShot(0, &connection_, &RobotConnection::initialize);
+  remote_status_ = "Enter the Pi connection details and select Connect.";
 }
 NavigationClient::~NavigationClient() {
   timer_.stop();
@@ -152,6 +153,18 @@ NavigationClient::~NavigationClient() {
     thread_.join();
   executor_.remove_node(node_);
 }
+void NavigationClient::connectToRobot(
+    const QString &host,
+    int port,
+    const QString &username,
+    const QString &password) {
+  if (startup_requested_ || model_.unresolved()) {
+    remote_status_ = "Cannot reconnect while navigation is active or a map is selected.";
+    Q_EMIT changed();
+    return;
+  }
+  connection_.connectToRobot(host, port, username, password);
+}
 void NavigationClient::post(std::function<void()> callback) {
   QMetaObject::invokeMethod(this, std::move(callback), Qt::QueuedConnection);
 }
@@ -163,7 +176,7 @@ void NavigationClient::selectMap(int index) {
   model_.selected_map = selected_.name.toStdString();
   startup_requested_ = true;
   startup_stamp_ = node_->now().nanoseconds();
-  startup_deadline_ = Clock::now() + std::chrono::seconds(30);
+  startup_deadline_ = Clock::now() + std::chrono::seconds(300);
   yaml_verified_ = localized_ = initial_pending_ = false;
   map_.reset();
   connection_.startNavigation(selected_);
@@ -227,10 +240,31 @@ void NavigationClient::tick() {
     for (size_t i = 0; i < 3; ++i)
       probeLifecycle(i, now);
     if (!startup_complete_) {
-      if (now >= startup_deadline_)
-        startup_failed_ = true;
-      else if (mapLoaded() && model_.server_available)
-        startup_complete_ = true;
+      if (now >= startup_deadline_) {
+        qWarning() << "RosEtch startup deadline reached";
+        qWarning() << "Selected YAML:" << selected_.yaml_path;
+        qWarning() << "YAML filename verified:" << yaml_verified_;
+        qWarning() << "Map parameter service available:"
+           << parameter_client_->service_is_ready();
+        qWarning() << "Map message received:" << bool(map_);
+        qWarning() << "Navigation action server available:"
+             << model_.server_available;
+        qWarning() << "Selection timestamp (ns):" << startup_stamp_;
+
+        if (map_) {
+          qWarning() << "Map frame:"
+               << QString::fromStdString(map_->header.frame_id);
+          qWarning() << "Expected frame:" << deployment_.map_frame;
+          qWarning() << "Map-load timestamp (ns):"
+               << stamp(map_->info.map_load_time);
+          qWarning() << "Occupancy grid valid:"
+               << RouteProcessor::validMap(*map_);
+      }
+
+      startup_failed_ = true;
+    } else if (mapLoaded() && model_.server_available) {
+      startup_complete_ = true;
+    }
     }
   }
   if (initial_pending_ && now > initial_deadline_)

@@ -25,7 +25,7 @@ public:
   using Action = nav2_msgs::action::NavigateThroughPoses;
   using Handle = rclcpp_action::ClientGoalHandle<Action>;
   using GetResult = Action::Impl::GetResultService;
-  static std::shared_ptr<NavigationClient> acquire();
+  static std::shared_ptr<NavigationClient> acquire(SshWorker *worker = nullptr);
   ~NavigationClient() override;
   RouteModel &model() { return model_; }
   const Deployment &deployment() const { return deployment_; }
@@ -34,17 +34,23 @@ public:
   }
   const std::vector<SavedMap> &maps() const { return connection_.maps(); }
   QString status() const;
+  bool canConnect() const { return !startup_requested_ && !model_.unresolved() && !connection_.busy(); }
   void selectMap(int index);
   void start();
   void stop();
   void reset();
   void routeChanged();
+  void connectToRobot(
+    const QString &host,
+    int port,
+    const QString &username,
+    const QString &password);
 Q_SIGNALS:
   void changed();
   void mapsChanged();
 
 private:
-  NavigationClient();
+  explicit NavigationClient(SshWorker *worker);
   struct Probe {
     bool waiting{false};
     int64_t request_id{0};

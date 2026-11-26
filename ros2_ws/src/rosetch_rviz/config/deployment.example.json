@@ -1,12 +1,11 @@
 {
   "ssh_endpoint": "ubuntu@mentorpi",
   "ssh_port": 22,
-  "ssh_identity_file": "",
+  "container_control": ["docker"],
   "container_exec": ["docker", "exec"],
   "container": "MentorPi",
   "setup_files": ["/opt/ros/humble/setup.bash", "/home/ubuntu/ros2_ws/install/setup.bash"],
   "need_compile": false,
-  "stop_in_container": false,
   "ros_domain_id": 0,
   "remote_environment": {},
   "map_frame": "map",

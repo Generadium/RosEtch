@@ -1,0 +1,32 @@
+#pragma once
+#include "rosetch_rviz/ssh_worker.hpp"
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+
+class FakeSshWorker : public rosetch_rviz::SshWorker {
+public:
+  void connectToHost(QString, int, QString, QString) override {
+    if (qEnvironmentVariableIsSet("ROSETCH_TEST_AUTH_FAIL"))
+      Q_EMIT authenticated(false, "SSH password authentication failed.");
+    else
+      Q_EMIT authenticated(true, "SSH authenticated.");
+  }
+  void execute(QString command) override {
+    const auto log = qgetenv("ROSETCH_TEST_LOG");
+    if (!log.isEmpty()) {
+      QFile file(QString::fromUtf8(log));
+      if (file.open(QIODevice::Append)) {
+        QJsonArray args; args.append(command);
+        file.write(QJsonDocument(args).toJson(QJsonDocument::Compact) + '\n');
+      }
+    }
+    if (qEnvironmentVariableIsSet("ROSETCH_TEST_SSH_FAIL")) {
+      Q_EMIT completed(1, {}, "mock SSH failure"); return;
+    }
+    QByteArray output;
+    if (command.contains("python3 -c"))
+      output = "ROSETCH_MAPS=[{\"name\":\"room\",\"yaml_path\":\"/maps/room.yaml\"}]\n";
+    Q_EMIT completed(0, output, {});
+  }
+};

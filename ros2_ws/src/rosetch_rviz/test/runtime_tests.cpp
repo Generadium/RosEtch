@@ -1,4 +1,5 @@
 #include "rosetch_rviz/navigation_client.hpp"
+#include "fake_ssh_worker.hpp"
 
 #include <QCoreApplication>
 #include <QElapsedTimer>
@@ -125,7 +126,8 @@ if 'python3 -c' in sys.argv[-1]:
     map.info.resolution = .1F;
     map.info.origin.orientation.w = 1;
     map.data.assign(10000, 0);
-    runtime = NavigationClient::acquire();
+    runtime = NavigationClient::acquire(new FakeSshWorker);
+    runtime->connectToRobot("fake-robot", 22, "test", "test");
     ASSERT_TRUE(waitFor([this] { return !runtime->maps().empty(); }));
     runtime->selectMap(0);
     map.info.map_load_time = robot->now();

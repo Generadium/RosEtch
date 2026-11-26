@@ -25,10 +25,15 @@ if(NOT ROSETCH_CORE_ONLY OR ROSETCH_CONNECTION_TESTS)
   set(ROSETCH_QT_MAJOR 5 CACHE STRING "Qt major version (Humble uses 5)")
   find_package(Qt${ROSETCH_QT_MAJOR} REQUIRED COMPONENTS Widgets)
   set(CMAKE_AUTOMOC ON)
-  add_library(rosetch_connection STATIC src/robot_connection.cpp include/rosetch_rviz/robot_connection.hpp)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(LIBSSH REQUIRED IMPORTED_TARGET libssh)
+  add_library(rosetch_connection STATIC src/robot_connection.cpp include/rosetch_rviz/robot_connection.hpp
+    src/ssh_worker.cpp include/rosetch_rviz/ssh_worker.hpp)
   set_target_properties(rosetch_connection PROPERTIES POSITION_INDEPENDENT_CODE ON)
   target_include_directories(rosetch_connection PUBLIC include)
-  target_link_libraries(rosetch_connection PUBLIC Qt${ROSETCH_QT_MAJOR}::Widgets)
+  target_link_libraries(rosetch_connection PUBLIC
+  Qt${ROSETCH_QT_MAJOR}::Widgets
+  PkgConfig::LIBSSH)
 endif()
 if(NOT ROSETCH_CORE_ONLY)
   set(ros_dependencies rviz_common rviz_rendering rviz_default_plugins pluginlib

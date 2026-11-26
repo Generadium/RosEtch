@@ -157,7 +157,7 @@ seconds, then requests Nav2 bringup. Readiness is determined by the loaded
 map, active navigation action server , lifecycle information where available, 
 and localization state.
 
-RosEtch calls `~/stop_ros.sh` upon initialization as HiWonder's documentation of the navigation and obstacle avoidance program states that calling the script before starting the navigation program halts all other ROS processes that may be running so that the navigation program can function without impedance. 
+RosEtch starts the configured container if needed, then discovers saved maps. Existing ROS processes continue running.
 
 The deployment configuration shall provide the robot SSH endpoint and authentication, the original container execution method, the ROS domain and network/discovery configuration, and the resolved ROS interface names. All SSH and readiness operations shall run without blocking the RViz GUI.
 

@@ -2,12 +2,12 @@
 
 #include <QJsonObject>
 #include <QObject>
-#include <QProcess>
+#include <QThread>
 #include <QStringList>
-#include <QTimer>
 #include <vector>
 
 namespace rosetch_rviz {
+class SshWorker;
 struct SavedMap {
   QString name;
   QString yaml_path;
@@ -20,11 +20,11 @@ struct Deployment {
   int port{22};
   QString identity_file;
   QStringList container_exec{"docker", "exec"};
+  QStringList container_control{"docker"};
   QString container{"MentorPi"};
   QStringList setup_files{"/opt/ros/humble/setup.bash",
                           "/home/ubuntu/ros2_ws/install/setup.bash"};
   bool need_compile{false};
-  bool stop_in_container{false};
   QJsonObject remote_environment;
   int ros_domain{0};
   QString map_frame{"map"}, base_frame{"base_footprint"};
@@ -41,8 +41,12 @@ struct Deployment {
 class RobotConnection : public QObject {
   Q_OBJECT
 public:
-  explicit RobotConnection(Deployment deployment, QObject *parent = nullptr);
-  void initialize();
+  explicit RobotConnection(Deployment deployment, QObject *parent = nullptr, SshWorker *worker = nullptr);
+  ~RobotConnection() override;
+  void connectToRobot(const QString &host, int port, const QString &username,
+                      const QString &password);
+  bool busy() const { return busy_; }
+  bool connected() const { return connected_; }
   void startNavigation(const SavedMap &map);
   const std::vector<SavedMap> &maps() const { return maps_; }
   static QString quote(const QString &value);
@@ -52,17 +56,19 @@ Q_SIGNALS:
   void startupFinished(bool success);
 
 private:
-  enum class Operation { Stop, Discover, Start };
+  enum class Operation { StartContainer, Discover, Start };
   Deployment deployment_;
-  QProcess *process_{nullptr};
-  QTimer timeout_;
+  QThread thread_;
+  SshWorker *worker_;
+  bool busy_{false};
+  bool connected_{false};
   std::vector<SavedMap> maps_;
-  Operation operation_{Operation::Stop};
-  bool timed_out_{false};
+  Operation operation_{Operation::StartContainer};
   QString environment() const;
   QString containerCommand(const QString &script, bool detached = false) const;
   void run(Operation operation, const QString &command);
-  void finished(int code, QProcess::ExitStatus status);
+  void initialize();
+  void finished(int code, const QByteArray &output, const QByteArray &errors);
   void discover();
 };
 } // namespace rosetch_rviz

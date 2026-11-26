@@ -1,4 +1,5 @@
 #include "rosetch_rviz/robot_connection.hpp"
+#include "rosetch_rviz/ssh_worker.hpp"
 
 #include <QFile>
 #include <QJsonArray>
@@ -66,7 +67,7 @@ Deployment Deployment::load() {
   d.host = string(o, "ssh_endpoint", "");
   // Endpoint is an SSH target, never an SSH option or an arbitrary shell
   // command.
-  if (!QRegularExpression("^(?:[A-Za-z0-9_.-]+@)?[A-Za-z0-9][A-Za-z0-9_.:-]*$")
+  if (!d.host.isEmpty() && !QRegularExpression("^(?:[A-Za-z0-9_.-]+@)?[A-Za-z0-9][A-Za-z0-9_.:-]*$")
            .match(d.host)
            .hasMatch())
     throw std::runtime_error(
@@ -74,16 +75,16 @@ Deployment Deployment::load() {
   d.port = integer(o, "ssh_port", 22);
   d.identity_file = o.value("ssh_identity_file").toString();
   d.container_exec = strings(o.value("container_exec"), d.container_exec);
+  d.container_control = strings(o.value("container_control"), d.container_control);
   d.container = string(o, "container", d.container);
   d.setup_files = strings(o.value("setup_files"), d.setup_files);
   d.need_compile = boolean(o, "need_compile", false);
-  d.stop_in_container = boolean(o, "stop_in_container", false);
   d.ros_domain = integer(o, "ros_domain_id", 0);
   if (o.contains("remote_environment")) {
     if (!o["remote_environment"].isObject())
       throw std::runtime_error("remote_environment must be an object.");
     d.remote_environment = o["remote_environment"].toObject();
-    const QStringList allowed{"ROS_LOCALHOST_ONLY",
+    const QStringList allowed{"HOST", "MASTER", "DEPTH_CAMERA_TYPE", "MACHINE_TYPE", "ROS_LOCALHOST_ONLY",
                               "ROS_DISCOVERY_SERVER",
                               "RMW_IMPLEMENTATION",
                               "CYCLONEDDS_URI",
@@ -94,7 +95,7 @@ Deployment Deployment::load() {
          it != d.remote_environment.end(); ++it)
       if (!allowed.contains(it.key()) || !it.value().isString())
         throw std::runtime_error("remote_environment must contain supported "
-                                 "DDS setting names and string values.");
+                                 "setting names and string values.");
   }
   bool domain_ok = true;
   const auto domain_env = qEnvironmentVariable("ROS_DOMAIN_ID", "0");
@@ -129,14 +130,38 @@ Deployment Deployment::load() {
   return d;
 }
 
-RobotConnection::RobotConnection(Deployment deployment, QObject *parent)
-    : QObject(parent), deployment_(std::move(deployment)) {
-  timeout_.setSingleShot(true);
-  connect(&timeout_, &QTimer::timeout, this, [this] {
-    timed_out_ = true;
-    if (process_)
-      process_->kill();
+RobotConnection::RobotConnection(Deployment deployment, QObject *parent, SshWorker *worker)
+    : QObject(parent), deployment_(std::move(deployment)), worker_(worker ? worker : new SshWorker) {
+  worker_->moveToThread(&thread_);
+  connect(&thread_, &QThread::finished, worker_, &QObject::deleteLater);
+  connect(worker_, &SshWorker::authenticated, this, [this](bool ok, const QString &message) {
+    connected_ = ok;
+    busy_ = false;
+    Q_EMIT statusChanged(message);
+    if (ok) initialize();
   });
+  connect(worker_, &SshWorker::completed, this, &RobotConnection::finished);
+  thread_.start();
+}
+RobotConnection::~RobotConnection() {
+  thread_.requestInterruption();
+  thread_.quit();
+  thread_.wait();
+}
+void RobotConnection::connectToRobot(const QString &host, int port, const QString &username,
+                                     const QString &password) {
+  if (busy_) return;
+  if (host.trimmed().isEmpty() || username.trimmed().isEmpty() || port < 1 || port > 65535) {
+    Q_EMIT statusChanged("Enter a valid host, username and port."); return;
+  }
+  busy_ = true;
+  connected_ = false;
+  maps_.clear();
+  Q_EMIT mapsChanged();
+  Q_EMIT statusChanged("Connecting to robot…");
+  QMetaObject::invokeMethod(worker_, [worker = worker_, host, port, username, password] {
+    worker->connectToHost(host, port, username, password);
+  }, Qt::QueuedConnection);
 }
 QString RobotConnection::quote(const QString &value) {
   QString escaped = value;
@@ -167,38 +192,42 @@ QString RobotConnection::containerCommand(const QString &script,
   return command.join(' ');
 }
 void RobotConnection::run(Operation operation, const QString &command) {
-  if (process_)
-    return;
+  if (busy_ || !connected_) return;
   operation_ = operation;
-  timed_out_ = false;
-  process_ = new QProcess(this);
-  QStringList args{"-o", "BatchMode=yes",
-                   "-o", "ConnectTimeout=5",
-                   "-o", "StrictHostKeyChecking=yes",
-                   "-p", QString::number(deployment_.port)};
-  if (!deployment_.identity_file.isEmpty())
-    args << "-i" << deployment_.identity_file;
-  args << deployment_.host << command;
-  connect(process_,
-          QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
-          &RobotConnection::finished);
-  connect(process_, &QProcess::errorOccurred, this,
-          [this](QProcess::ProcessError error) {
-            if (error == QProcess::FailedToStart)
-              finished(-1, QProcess::CrashExit);
-          });
-  timeout_.start(15000);
-  process_->start("ssh", args, QIODevice::ReadOnly);
+  busy_ = true;
+  QMetaObject::invokeMethod(worker_, [worker = worker_, command] { worker->execute(command); }, Qt::QueuedConnection);
 }
 void RobotConnection::initialize() {
-  Q_EMIT statusChanged("Connecting to robot; running existing stop_ros.sh…");
-  const QString stop = "bash \"$HOME/stop_ros.sh\"";
-  run(Operation::Stop, deployment_.stop_in_container
-                           ? containerCommand(environment() + stop)
-                           : stop);
+ 
+  QStringList control;
+  for (const auto &part : deployment_.container_control)
+    control.append(quote(part));
+
+  const QString docker = control.join(' ');
+  const QString container = quote(deployment_.container);
+
+  // Inspect first so an already-running container is left alone.
+  // A missing container or a Docker permission error stops the sequence.
+  const QString command =
+      "set -e; "
+      "state=$(" + docker +
+      " inspect --format '{{.State.Running}}' " + container + "); "
+      "if [ \"$state\" = false ]; then "
+      + docker + " start " + container + " >/dev/null; "
+      "elif [ \"$state\" != true ]; then "
+      "echo 'Unexpected container state' >&2; exit 1; "
+      "fi; "
+      "state=$(" + docker +
+      " inspect --format '{{.State.Running}}' " + container + "); "
+      "if [ \"$state\" != true ]; then "
+      "echo 'Container is not running after startup' >&2; exit 1; "
+      "fi";
+
+  run(Operation::StartContainer, command);
+  Q_EMIT statusChanged("Checking and starting the robot container…");
 }
+
 void RobotConnection::discover() {
-  Q_EMIT statusChanged("Robot reachable. Discovering saved trinary maps…");
   // Runs in memory in the EXISTING container. Uses the launch file's directory
   // rule.
   const QString script = R"PY(import json, os, pathlib
@@ -229,6 +258,7 @@ print('ROSETCH_MAPS=' + json.dumps(maps))
 )PY";
   run(Operation::Discover,
       containerCommand(environment() + "python3 -c " + quote(script)));
+  Q_EMIT statusChanged("Robot reachable. Discovering saved trinary maps…");
 }
 void RobotConnection::startNavigation(const SavedMap &map) {
   // Docker's detached exec keeps ros2 launch alive when the initiating SSH
@@ -237,34 +267,27 @@ void RobotConnection::startNavigation(const SavedMap &map) {
                          "exec ros2 launch navigation navigation.launch.py " +
                          quote("map:=" + map.name) +
                          " </dev/null >/tmp/rosetch_navigation.log 2>&1";
+  run(Operation::Start, containerCommand(script, true));
   Q_EMIT statusChanged(
       "Navigation startup requested. Waiting for ROS readiness…");
-  run(Operation::Start, containerCommand(script, true));
 }
-void RobotConnection::finished(int code, QProcess::ExitStatus status) {
-  if (!process_)
-    return;
-  timeout_.stop();
-  const auto output = process_->readAllStandardOutput();
-  const auto errors = process_->readAllStandardError();
-  process_->deleteLater();
-  process_ = nullptr;
-  const bool success =
-      !timed_out_ && code == 0 && status == QProcess::NormalExit;
-  if (!success) {
-    Q_EMIT statusChanged("SSH operation failed: " +
-                         (timed_out_ ? QString("deadline exceeded")
-                                     : QString::fromUtf8(errors).left(600)));
+void RobotConnection::finished(int code, const QByteArray &output, const QByteArray &errors) {
+  busy_ = false;
+  if (code != 0) {
+    if (code < 0) connected_ = false;
+    const QString detail = errors.isEmpty() ? QString("remote command exited with code %1").arg(code)
+                                            : QString::fromUtf8(errors).left(600);
+    Q_EMIT statusChanged("SSH operation failed: " + detail);
     if (operation_ == Operation::Start)
       Q_EMIT startupFinished(false);
     return;
   }
-  if (operation_ == Operation::Stop) {
-    discover();
-    return;
-  }
   if (operation_ == Operation::Start) {
     Q_EMIT startupFinished(true);
+    return;
+  }
+  if (operation_ == Operation::StartContainer) {
+    discover();
     return;
   }
   bool parsed = false;

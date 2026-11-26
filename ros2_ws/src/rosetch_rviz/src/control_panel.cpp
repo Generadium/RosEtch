@@ -6,11 +6,44 @@
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QVBoxLayout>
+#include <QFormLayout>
+#include <QLineEdit>
+#include <QSpinBox>
 #include <pluginlib/class_list_macros.hpp>
 
 namespace rosetch_rviz {
 ControlPanel::ControlPanel(QWidget *parent) : rviz_common::Panel(parent) {
   auto *layout = new QVBoxLayout(this);
+  auto *connection_form = new QFormLayout;
+
+  host_ = new QLineEdit(this);
+  host_->setPlaceholderText("192.168.1.42");
+
+  username_ = new QLineEdit(this);
+  username_->setPlaceholderText("ubuntu");
+
+  port_ = new QSpinBox(this);
+  port_->setRange(1, 65535);
+  port_->setValue(22);
+
+  password_ = new QLineEdit(this);
+  password_->setEchoMode(QLineEdit::Password);
+
+  connection_form->addRow("Pi IP or hostname", host_);
+  connection_form->addRow("Username", username_);
+  connection_form->addRow("SSH port", port_);
+  connection_form->addRow("Password", password_);
+
+  layout->addLayout(connection_form);
+
+  connect_ = new QPushButton("Connect to Pi", this);
+  layout->addWidget(connect_);
+
+  auto *connection_help = new QLabel(
+    "Connecting starts the robot container and finds saved maps.",
+    this);
+  connection_help->setWordWrap(true);
+  layout->addWidget(connection_help);
   layout->addWidget(new QLabel("Saved map", this));
   maps_ = new QComboBox(this);
   maps_->addItem("Connecting…");
@@ -50,6 +83,28 @@ void ControlPanel::onInitialize() {
     status_->setText(QString::fromUtf8(e.what()));
     return;
   }
+  const auto &deployment = runtime_->deployment();
+  const int separator = deployment.host.indexOf('@');
+  if (separator >= 0) {
+    username_->setText(deployment.host.left(separator));
+    host_->setText(deployment.host.mid(separator + 1));
+  } else {
+    host_->setText(deployment.host);
+  }
+  port_->setValue(deployment.port);
+  connect(connect_, &QPushButton::clicked, this, [this] {
+    const QString host = host_->text().trimmed();
+    const QString username = username_->text().trimmed();
+    QString password = password_->text();
+    if (host.isEmpty() || username.isEmpty() || password.isEmpty()) {
+      status_->setText("Enter the Pi's host, username, and password.");
+      return;
+    }
+    password_->clear();
+    runtime_->connectToRobot(host, port_->value(), username, password);
+    password.fill(QChar(0));
+    refresh();
+  });
   connect(runtime_.get(), &NavigationClient::changed, this,
           &ControlPanel::refresh);
   connect(runtime_.get(), &NavigationClient::mapsChanged, this,
@@ -83,10 +138,12 @@ void ControlPanel::refreshMaps() {
 }
 void ControlPanel::refresh() {
   const auto &model = runtime_->model();
+  connect_->setEnabled(runtime_->canConnect());
   maps_->setEnabled(model.selected_map.empty() && maps_->count() > 1);
-  start_->setEnabled(model.canStart());
-  stop_->setEnabled(model.canStop());
-  reset_->setEnabled(model.canReset());
+  const bool map_selected = !model.selected_map.empty();
+  start_->setEnabled(map_selected);
+  stop_->setEnabled(map_selected);
+  reset_->setEnabled(map_selected);
   status_->setText(runtime_->status());
 }
 } // namespace rosetch_rviz
