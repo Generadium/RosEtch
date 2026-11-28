@@ -2,10 +2,12 @@
 #include "rosetch_rviz/ssh_worker.hpp"
 
 #include <QFile>
+#include <QDebug>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonParseError>
 #include <QRegularExpression>
+#include <QUuid>
 #include <stdexcept>
 #include <utility>
 
@@ -110,6 +112,9 @@ Deployment Deployment::load() {
   d.marker_topic = string(o, "marker_topic", d.marker_topic);
   d.amcl_topic = string(o, "amcl_pose_topic", d.amcl_topic);
   d.initial_pose_topic = string(o, "initial_pose_topic", d.initial_pose_topic);
+  d.amcl_update_service = string(
+      o, "amcl_update_service",
+      d.amcl_topic.left(d.amcl_topic.lastIndexOf('/')) + "/request_nomotion_update");
   d.action = string(o, "navigation_action", d.action);
   d.map_parameters = string(o, "map_parameters_service", d.map_parameters);
   d.lifecycle_services =
@@ -121,7 +126,7 @@ Deployment Deployment::load() {
   d.tf_static_topic = string(o, "tf_static_topic", d.tf_static_topic);
   QStringList names{d.map_topic,          d.marker_topic,   d.amcl_topic,
                     d.initial_pose_topic, d.action,         d.map_parameters,
-                    d.tf_topic,           d.tf_static_topic};
+                    d.tf_topic,           d.tf_static_topic, d.amcl_update_service};
   names.append(d.lifecycle_services);
   for (const auto &name : names)
     if (!name.startsWith('/'))
@@ -144,13 +149,14 @@ RobotConnection::RobotConnection(Deployment deployment, QObject *parent, SshWork
   thread_.start();
 }
 RobotConnection::~RobotConnection() {
+  shutdownNavigation();
   thread_.requestInterruption();
   thread_.quit();
   thread_.wait();
 }
 void RobotConnection::connectToRobot(const QString &host, int port, const QString &username,
                                      const QString &password) {
-  if (busy_) return;
+  if (busy_ || shutting_down_) return;
   if (host.trimmed().isEmpty() || username.trimmed().isEmpty() || port < 1 || port > 65535) {
     Q_EMIT statusChanged("Enter a valid host, username and port."); return;
   }
@@ -181,18 +187,23 @@ QString RobotConnection::environment() const {
   return result;
 }
 QString RobotConnection::containerCommand(const QString &script,
-                                          bool detached) const {
+                                          bool detached,
+                                          const QString &session) const {
   QStringList command;
   for (const auto &part : deployment_.container_exec)
     command.append(quote(part));
   if (detached)
     command.append("-d");
+  if (!session.isEmpty()) {
+    command.append("--env");
+    command.append(quote("ROSETCH_SESSION_ID=" + session));
+  }
   command.append(quote(deployment_.container));
   command.append("bash -lc " + quote(script));
   return command.join(' ');
 }
 void RobotConnection::run(Operation operation, const QString &command) {
-  if (busy_ || !connected_) return;
+  if (busy_ || !connected_ || shutting_down_) return;
   operation_ = operation;
   busy_ = true;
   QMetaObject::invokeMethod(worker_, [worker = worker_, command] { worker->execute(command); }, Qt::QueuedConnection);
@@ -261,17 +272,96 @@ print('ROSETCH_MAPS=' + json.dumps(maps))
   Q_EMIT statusChanged("Robot reachable. Discovering saved trinary maps…");
 }
 void RobotConnection::startNavigation(const SavedMap &map) {
-  // Docker's detached exec keeps ros2 launch alive when the initiating SSH
-  // exits.
+  if (busy_ || !connected_ || shutting_down_ || navigation_requested_)
+    return;
+  // Tag the process from creation, including its setup shell, so closing RViz
+  // immediately after selection cannot miss a launch that is still starting.
+  navigation_session_ = QUuid::createUuid().toString(QUuid::WithoutBraces);
+  navigation_requested_ = true;
   const QString script = environment() +
                          "exec ros2 launch navigation navigation.launch.py " +
                          quote("map:=" + map.name) +
                          " </dev/null >/tmp/rosetch_navigation.log 2>&1";
-  run(Operation::Start, containerCommand(script, true));
+  run(Operation::Start, containerCommand(script, true, navigation_session_));
   Q_EMIT statusChanged(
       "Navigation startup requested. Waiting for ROS readiness…");
 }
+bool RobotConnection::shutdownNavigation() {
+  shutting_down_ = true;
+  if (!navigation_requested_ || cleanup_attempted_)
+    return cleanup_succeeded_;
+  cleanup_attempted_ = true;
+  cleanup_succeeded_ = false;
+  // Execute in the existing container without setting the launch's tag on the
+  // cleanup process. Match the exact inherited tag, never a generic ROS name.
+  const QString script = R"CLEANUP(import os, pathlib, signal, sys, time
+session = sys.argv[1]
+if not session or any(c not in '0123456789abcdef-' for c in session):
+    raise RuntimeError('Invalid RosEtch session ID')
+tag = ('ROSETCH_SESSION_ID=' + session).encode()
+def owned():
+    result = []
+    for entry in pathlib.Path('/proc').iterdir():
+        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+            continue
+        try:
+            if tag in (entry / 'environ').read_bytes().split(b'\0'):
+                result.append(int(entry.name))
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+    return result
+for sig, timeout in ((signal.SIGINT, 6), (signal.SIGTERM, 2), (signal.SIGKILL, 1)):
+    deadline = time.monotonic() + timeout
+    signaled = set()
+    while True:
+        remaining = owned()
+        if not remaining:
+            print('ROSETCH_STOPPED=' + session)
+            sys.exit(0)
+        for pid in remaining:
+            if pid in signaled:
+                continue
+            try:
+                # Recheck identity before signaling a process found in /proc.
+                if tag in pathlib.Path('/proc', str(pid), 'environ').read_bytes().split(b'\0'):
+                    os.kill(pid, sig)
+                    signaled.add(pid)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+raise RuntimeError('RosEtch session did not stop: ' + str(owned()))
+)CLEANUP";
+  const QString command = containerCommand(
+      "python3 -c " + quote(script) + " " + quote(navigation_session_));
+  int result = -1;
+  QByteArray output, errors;
+  if (thread_.isRunning()) {
+    const auto reply = connect(
+        worker_, &SshWorker::completed, worker_,
+        [&](int code, const QByteArray &out, const QByteArray &err) {
+          result = code;
+          output = out;
+          errors = err;
+        }, Qt::DirectConnection);
+    // This queues behind an in-flight startup, and completes before SSH is
+    // disconnected. It does not depend on the GUI event loop during shutdown.
+    QMetaObject::invokeMethod(worker_, [worker = worker_, command] {
+      worker->execute(command);
+    }, Qt::BlockingQueuedConnection);
+    disconnect(reply);
+  }
+  cleanup_succeeded_ = result == 0 &&
+      output.split('\n').contains(("ROSETCH_STOPPED=" + navigation_session_).toUtf8());
+  if (!cleanup_succeeded_)
+    qWarning() << "RosEtch could not confirm navigation shutdown for session"
+               << navigation_session_ << errors;
+  return cleanup_succeeded_;
+}
 void RobotConnection::finished(int code, const QByteArray &output, const QByteArray &errors) {
+  if (shutting_down_)
+    return;
   busy_ = false;
   if (code != 0) {
     if (code < 0) connected_ = false;

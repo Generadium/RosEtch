@@ -30,6 +30,7 @@ struct Deployment {
   QString map_frame{"map"}, base_frame{"base_footprint"};
   QString map_topic{"/map"}, marker_topic{"/rosetch/route"};
   QString amcl_topic{"/amcl_pose"}, initial_pose_topic{"/initialpose"};
+  QString amcl_update_service{"/request_nomotion_update"};
   QString action{"/navigate_through_poses"};
   QString map_parameters{"/map_server/get_parameters"};
   QStringList lifecycle_services{"/bt_navigator/get_state", "/amcl/get_state",
@@ -48,6 +49,7 @@ public:
   bool busy() const { return busy_; }
   bool connected() const { return connected_; }
   void startNavigation(const SavedMap &map);
+  bool shutdownNavigation();
   const std::vector<SavedMap> &maps() const { return maps_; }
   static QString quote(const QString &value);
 Q_SIGNALS:
@@ -62,10 +64,14 @@ private:
   SshWorker *worker_;
   bool busy_{false};
   bool connected_{false};
+  bool shutting_down_{false}, navigation_requested_{false},
+      cleanup_attempted_{false}, cleanup_succeeded_{true};
+  QString navigation_session_;
   std::vector<SavedMap> maps_;
   Operation operation_{Operation::StartContainer};
   QString environment() const;
-  QString containerCommand(const QString &script, bool detached = false) const;
+  QString containerCommand(const QString &script, bool detached = false,
+                           const QString &session = {}) const;
   void run(Operation operation, const QString &command);
   void initialize();
   void finished(int code, const QByteArray &output, const QByteArray &errors);

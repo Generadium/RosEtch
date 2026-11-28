@@ -70,6 +70,7 @@ if os.environ.get('ROSETCH_TEST_SSH_FAIL'):
     qputenv("ROS_DOMAIN_ID", old_domain);
     qunsetenv("ROSETCH_TEST_SSH_FAIL");
     qunsetenv("ROSETCH_TEST_AUTH_FAIL");
+    qunsetenv("ROSETCH_TEST_CLEANUP_FAIL");
     qunsetenv("ROSETCH_TEST_LOG");
   }
 };
@@ -89,6 +90,17 @@ TEST_F(ConnectionTest, MissingOrMalformedConfigurationFailsBeforeSSH) {
   EXPECT_THROW(Deployment::load(), std::runtime_error);
   qputenv("ROSETCH_CONFIG", (temporary.path() + "/deployment.json").toUtf8());
   write(temporary.path() + "/deployment.json", "{");
+  EXPECT_THROW(Deployment::load(), std::runtime_error);
+}
+TEST_F(ConnectionTest, AmclUpdateServiceDefaultsToPoseNamespaceAndCanBeOverridden) {
+  write(temporary.path() + "/deployment.json",
+        R"({"ros_domain_id":7,"amcl_pose_topic":"/robot/amcl_pose"})");
+  EXPECT_EQ(Deployment::load().amcl_update_service, "/robot/request_nomotion_update");
+  write(temporary.path() + "/deployment.json",
+        R"({"ros_domain_id":7,"amcl_pose_topic":"/robot/amcl_pose","amcl_update_service":"/custom/update"})");
+  EXPECT_EQ(Deployment::load().amcl_update_service, "/custom/update");
+  write(temporary.path() + "/deployment.json",
+        R"({"ros_domain_id":7,"amcl_update_service":"relative/update"})");
   EXPECT_THROW(Deployment::load(), std::runtime_error);
 }
 TEST_F(ConnectionTest,
@@ -121,7 +133,7 @@ TEST_F(ConnectionTest,
   EXPECT_TRUE(discovery.contains("need_compile=False"));
   EXPECT_TRUE(discovery.contains("python3 -c"));
   auto launch = QJsonDocument::fromJson(lines[2]).array().last().toString();
-  EXPECT_TRUE(launch.contains("'docker' 'exec' -d 'MentorPi'"));
+  EXPECT_TRUE(launch.contains("'docker' 'exec' -d --env 'ROSETCH_SESSION_ID="));
   EXPECT_TRUE(launch.contains("export HOST="));
   EXPECT_TRUE(launch.contains("robot_test"));
   EXPECT_TRUE(launch.contains("export MASTER="));
@@ -135,6 +147,60 @@ TEST_F(ConnectionTest,
       launch.contains("exec ros2 launch navigation navigation.launch.py"));
   EXPECT_FALSE(launch.contains("use_teb"));
   EXPECT_FALSE(launch.contains("load_map"));
+  EXPECT_TRUE(connection.shutdownNavigation());
+  EXPECT_TRUE(connection.shutdownNavigation());
+  file.close();
+  ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+  lines = file.readAll().trimmed().split('\n');
+  ASSERT_EQ(lines.size(), 4);
+  const auto cleanup = QJsonDocument::fromJson(lines.back()).array().last().toString();
+  const auto session = QRegularExpression(
+      "[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}").match(launch).captured();
+  EXPECT_FALSE(session.isEmpty());
+  EXPECT_TRUE(cleanup.contains(session));
+  EXPECT_TRUE(cleanup.contains("ROSETCH_STOPPED="));
+  EXPECT_FALSE(cleanup.contains(" -d "));
+  EXPECT_FALSE(cleanup.contains("pkill"));
+  EXPECT_FALSE(cleanup.contains("docker stop"));
+}
+TEST_F(ConnectionTest, DestructionCleansUpAQueuedStartBeforeDisconnecting) {
+  {
+    RobotConnection connection(Deployment::load(), nullptr, new FakeSshWorker);
+    connection.connectToRobot("robot", 22, "ubuntu", "test");
+    ASSERT_TRUE(waitFor([&] { return !connection.maps().empty(); }));
+    connection.startNavigation(connection.maps().front());
+    // Do not process the startup completion on the GUI thread before closing.
+  }
+  QFile file(temporary.path() + "/commands.jsonl");
+  ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+  const auto lines = file.readAll().trimmed().split('\n');
+  ASSERT_EQ(lines.size(), 4);
+  EXPECT_TRUE(QJsonDocument::fromJson(lines[2]).array().last().toString().contains("map:=room"));
+  EXPECT_TRUE(QJsonDocument::fromJson(lines[3]).array().last().toString().contains("ROSETCH_STOPPED="));
+}
+TEST_F(ConnectionTest, ClosingWithoutStartingNavigationDoesNotStopOtherProcesses) {
+  {
+    RobotConnection connection(Deployment::load(), nullptr, new FakeSshWorker);
+    connection.connectToRobot("robot", 22, "ubuntu", "test");
+    ASSERT_TRUE(waitFor([&] { return !connection.maps().empty(); }));
+  }
+  QFile file(temporary.path() + "/commands.jsonl");
+  ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+  const auto contents = file.readAll();
+  EXPECT_EQ(contents.trimmed().split('\n').size(), 2);
+  EXPECT_FALSE(contents.contains("ROSETCH_STOPPED="));
+}
+TEST_F(ConnectionTest, FailedCleanupIsReportedAndNotRepeatedDuringDestruction) {
+  RobotConnection connection(Deployment::load(), nullptr, new FakeSshWorker);
+  connection.connectToRobot("robot", 22, "ubuntu", "test");
+  ASSERT_TRUE(waitFor([&] { return !connection.maps().empty(); }));
+  connection.startNavigation(connection.maps().front());
+  qputenv("ROSETCH_TEST_CLEANUP_FAIL", "1");
+  EXPECT_FALSE(connection.shutdownNavigation());
+  EXPECT_FALSE(connection.shutdownNavigation());
+  QFile file(temporary.path() + "/commands.jsonl");
+  ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+  EXPECT_EQ(file.readAll().trimmed().split('\n').size(), 4);
 }
 TEST_F(ConnectionTest, SSHFailurePreventsDiscoveryAndReportsFailure) {
   qputenv("ROSETCH_TEST_SSH_FAIL", "1");

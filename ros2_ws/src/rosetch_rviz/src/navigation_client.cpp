@@ -1,6 +1,7 @@
 #include "rosetch_rviz/navigation_client.hpp"
 
 #include <QDir>
+#include <QCoreApplication>
 #include <QMetaObject>
 #include <QDebug>
 #include <action_msgs/msg/goal_status.hpp>
@@ -57,6 +58,8 @@ NavigationClient::NavigationClient(SshWorker *worker)
       node_, deployment_.action.toStdString());
   result_client_ = node_->create_client<GetResult>(
       deployment_.action.toStdString() + "/_action/get_result");
+  localization_update_client_ = node_->create_client<std_srvs::srv::Empty>(
+      deployment_.amcl_update_service.toStdString());
   parameter_client_ = node_->create_client<rcl_interfaces::srv::GetParameters>(
       deployment_.map_parameters.toStdString());
   for (size_t i = 0; i < 3; ++i)
@@ -78,12 +81,15 @@ NavigationClient::NavigationClient(SshWorker *worker)
         post([this, p, received] {
           if (!startup_requested_ || startup_failed_ || !mapLoaded() ||
               !validPose(*p, deployment_.map_frame) ||
-              stamp(p->header.stamp) < startup_stamp_)
+              received < startup_received_)
             return;
           localized_ = false;
           initial_pending_ = true;
-          initial_stamp_ = stamp(p->header.stamp);
+          initial_received_ = received;
           initial_deadline_ = received + std::chrono::seconds(10);
+          localization_issue_.clear();
+          clearLocalizationUpdate();
+          localization_probe_.next = received + std::chrono::seconds(1);
         });
       });
   // Best effort subscriber also matches a reliable AMCL publisher.
@@ -91,13 +97,28 @@ NavigationClient::NavigationClient(SshWorker *worker)
       deployment_.amcl_topic.toStdString(), rclcpp::QoS(10).best_effort(),
       [this](Pose::ConstSharedPtr p) {
         const auto received = Clock::now();
-        post([this, p, received] {
-          if (initial_pending_ && received <= initial_deadline_ &&
-              stamp(p->header.stamp) > initial_stamp_ &&
-              validPose(*p, deployment_.map_frame)) {
-            localized_ = true;
-            initial_pending_ = false;
+        const auto received_stamp = node_->now().nanoseconds();
+        post([this, p, received, received_stamp] {
+          if (!initial_pending_ || received < initial_received_ ||
+              received > initial_deadline_)
+            return;
+          if (!validPose(*p, deployment_.map_frame)) {
+            localization_issue_ = "AMCL returned an invalid pose or a different map frame.";
+            return;
           }
+          // AMCL stamps its estimate with the laser scan time, which can
+          // precede the operator's click even when AMCL processed that click.
+          // Require a newly received, recent estimate instead of comparing
+          // the scan timestamp against the initial-pose timestamp.
+          const double age = (received_stamp - stamp(p->header.stamp)) / 1e9;
+          if (std::abs(age) > 10) {
+            localization_issue_ = "AMCL pose time is more than 10 seconds from workstation time. Check clock synchronization.";
+            return;
+          }
+          localized_ = true;
+          initial_pending_ = false;
+          localization_issue_.clear();
+          clearLocalizationUpdate();
         });
       });
   connect(&connection_, &RobotConnection::mapsChanged, this,
@@ -115,6 +136,8 @@ NavigationClient::NavigationClient(SshWorker *worker)
             Q_EMIT changed();
           });
   connect(&timer_, &QTimer::timeout, this, &NavigationClient::tick);
+  connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit,
+          this, &NavigationClient::shutdown);
   executor_.add_node(node_);
   thread_ = std::thread([this] {
     try {
@@ -133,6 +156,12 @@ NavigationClient::NavigationClient(SshWorker *worker)
   remote_status_ = "Enter the Pi connection details and select Connect.";
 }
 NavigationClient::~NavigationClient() {
+  shutdown();
+}
+void NavigationClient::shutdown() {
+  if (shutting_down_)
+    return;
+  shutting_down_ = true;
   timer_.stop();
   // Never claim shutdown has stopped a robot. Normal operation uses Stop and
   // waits for a terminal result BEFORE closing RViz. A final request is best
@@ -148,6 +177,7 @@ NavigationClient::~NavigationClient() {
       }
     }
   }
+  connection_.shutdownNavigation();
   executor_.cancel();
   if (thread_.joinable())
     thread_.join();
@@ -158,6 +188,8 @@ void NavigationClient::connectToRobot(
     int port,
     const QString &username,
     const QString &password) {
+  if (shutting_down_)
+    return;
   if (startup_requested_ || model_.unresolved()) {
     remote_status_ = "Cannot reconnect while navigation is active or a map is selected.";
     Q_EMIT changed();
@@ -169,14 +201,21 @@ void NavigationClient::post(std::function<void()> callback) {
   QMetaObject::invokeMethod(this, std::move(callback), Qt::QueuedConnection);
 }
 void NavigationClient::selectMap(int index) {
-  if (startup_requested_ || index < 0 ||
+  if (shutting_down_ || startup_requested_ || index < 0 ||
       static_cast<size_t>(index) >= maps().size())
     return;
+  if (action_->action_server_is_ready() || parameter_client_->service_is_ready()) {
+    remote_status_ = "Navigation or a map server is already running. Stop the previous navigation launch, then select a map.";
+    Q_EMIT mapsChanged();
+    Q_EMIT changed();
+    return;
+  }
   selected_ = maps()[static_cast<size_t>(index)];
   model_.selected_map = selected_.name.toStdString();
   startup_requested_ = true;
   startup_stamp_ = node_->now().nanoseconds();
-  startup_deadline_ = Clock::now() + std::chrono::seconds(300);
+  startup_received_ = Clock::now();
+  startup_deadline_ = startup_received_ + std::chrono::seconds(30);
   yaml_verified_ = localized_ = initial_pending_ = false;
   map_.reset();
   connection_.startNavigation(selected_);
@@ -221,10 +260,14 @@ QString NavigationClient::status() const {
     return "ROS communication unavailable. Waiting for BT Navigator…";
   if (!lifecycle_active_[0] || !lifecycle_active_[1] || !lifecycle_active_[2])
     return "Waiting for navigation lifecycle readiness…";
-  if (!localized_)
+  if (!localized_) {
+    if (!initial_pending_ && !localization_issue_.isEmpty())
+      return "Initial pose was not confirmed. " + localization_issue_ +
+             " Set 2D Pose Estimate again.";
     return initial_pending_
                ? "Waiting for AMCL to confirm the initial pose…"
                : "Set the initial pose using RViz 2D Pose Estimate.";
+  }
   if (!currentTransform())
     return "Waiting for a current map-to-base transform…";
   if (!model_.message.empty())
@@ -232,6 +275,8 @@ QString NavigationClient::status() const {
   return "Localized and ready. Select Draw Route and drag on the map.";
 }
 void NavigationClient::tick() {
+  if (shutting_down_)
+    return;
   const auto now = Clock::now();
   model_.server_available = action_->action_server_is_ready();
   model_.tick(now);
@@ -267,8 +312,16 @@ void NavigationClient::tick() {
     }
     }
   }
-  if (initial_pending_ && now > initial_deadline_)
-    initial_pending_ = false;
+  if (initial_pending_) {
+    if (now > initial_deadline_) {
+      initial_pending_ = false;
+      clearLocalizationUpdate();
+      if (localization_issue_.isEmpty())
+        localization_issue_ = "No AMCL pose arrived within 10 seconds. Check LiDAR data and ROS communication.";
+    } else {
+      requestLocalizationUpdate(now);
+    }
+  }
   model_.ready =
       startup_complete_ && !startup_failed_ && mapLoaded() && localized_ &&
       model_.server_available && !communication_lost_ && lifecycle_active_[0] &&
@@ -277,6 +330,43 @@ void NavigationClient::tick() {
       !communication_lost_ && model_.server_available)
     recoverResult(now);
   Q_EMIT changed();
+}
+void NavigationClient::clearLocalizationUpdate() {
+  auto &p = localization_probe_;
+  if (p.waiting)
+    localization_update_client_->remove_pending_request(p.request_id);
+  p.waiting = false;
+  ++p.generation;
+}
+void NavigationClient::requestLocalizationUpdate(Clock::time_point now) {
+  auto &p = localization_probe_;
+  if (p.waiting && now >= p.deadline)
+    clearLocalizationUpdate();
+  if (p.waiting || now < p.next ||
+      !localization_update_client_->service_is_ready())
+    return;
+  // A stationary AMCL filter need not publish another pose after its first
+  // scan. This existing service requests a sensor update without moving the
+  // robot or changing the submitted initial estimate. Its reply is not pose
+  // confirmation; only the AMCL subscription above can confirm localization.
+  p.waiting = true;
+  p.deadline = now + std::chrono::seconds(2);
+  p.next = p.deadline;
+  const auto generation = ++p.generation;
+  try {
+    auto future = localization_update_client_->async_send_request(
+        std::make_shared<std_srvs::srv::Empty::Request>(),
+        [this, generation](rclcpp::Client<std_srvs::srv::Empty>::SharedFuture) {
+          post([this, generation] {
+            if (generation == localization_probe_.generation)
+              localization_probe_.waiting = false;
+          });
+        });
+    p.request_id = future.request_id;
+  } catch (const std::exception &) {
+    p.waiting = false;
+    localization_issue_ = "Unable to request an AMCL update. Check ROS communication.";
+  }
 }
 void NavigationClient::probeParameters(Clock::time_point now) {
   auto &p = parameter_probe_;
@@ -378,6 +468,8 @@ void NavigationClient::probeLifecycle(size_t index, Clock::time_point now) {
   p.request_id = future.request_id;
 }
 void NavigationClient::start() {
+  if (shutting_down_)
+    return;
   // Refresh all cached readiness gates immediately at the user's click.
   tick();
   if (!model_.submit())

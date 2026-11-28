@@ -38,7 +38,7 @@ endif()
 if(NOT ROSETCH_CORE_ONLY)
   set(ros_dependencies rviz_common rviz_rendering rviz_default_plugins pluginlib
     rclcpp rclcpp_action nav2_msgs nav_msgs geometry_msgs visualization_msgs
-    action_msgs rcl_interfaces lifecycle_msgs tf2 tf2_ros)
+    action_msgs rcl_interfaces lifecycle_msgs std_srvs tf2 tf2_ros)
   foreach(dependency IN LISTS ros_dependencies)
     find_package(${dependency} REQUIRED)
   endforeach()
@@ -49,7 +49,7 @@ if(NOT ROSETCH_CORE_ONLY)
   target_link_libraries(rosetch_rviz_plugins rosetch_route rosetch_connection
     rviz_common::rviz_common rviz_rendering::rviz_rendering pluginlib::pluginlib
     rclcpp::rclcpp rclcpp_action::rclcpp_action tf2::tf2 tf2_ros::tf2_ros)
-  foreach(messages nav2_msgs nav_msgs geometry_msgs visualization_msgs action_msgs rcl_interfaces lifecycle_msgs)
+  foreach(messages nav2_msgs nav_msgs geometry_msgs visualization_msgs action_msgs rcl_interfaces lifecycle_msgs std_srvs)
     target_link_libraries(rosetch_rviz_plugins ${messages}::${messages}__rosidl_typesupport_cpp)
   endforeach()
   pluginlib_export_plugin_description_file(rviz_common plugin_description.xml)
@@ -61,6 +61,9 @@ if(BUILD_TESTING)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   add_test(NAME discovery_tests COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/test/test_discovery.py ${CMAKE_CURRENT_SOURCE_DIR}/src/robot_connection.cpp)
+  add_test(NAME shutdown_tests COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/test_navigation_shutdown.py ${CMAKE_CURRENT_SOURCE_DIR}/src/robot_connection.cpp)
+  set_tests_properties(shutdown_tests PROPERTIES TIMEOUT 30)
   ament_add_gtest(route_tests test/route_tests.cpp)
   target_link_libraries(route_tests rosetch_route)
   if(ROSETCH_CONNECTION_TESTS)

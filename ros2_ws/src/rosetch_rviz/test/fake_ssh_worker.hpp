@@ -3,6 +3,7 @@
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QRegularExpression>
 
 class FakeSshWorker : public rosetch_rviz::SshWorker {
 public:
@@ -25,7 +26,15 @@ public:
       Q_EMIT completed(1, {}, "mock SSH failure"); return;
     }
     QByteArray output;
-    if (command.contains("python3 -c"))
+    if (command.contains("ROSETCH_STOPPED=")) {
+      if (qEnvironmentVariableIsSet("ROSETCH_TEST_CLEANUP_FAIL")) {
+        Q_EMIT completed(1, {}, "mock cleanup failure");
+        return;
+      }
+      const auto match = QRegularExpression(
+          "[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}").match(command);
+      output = "ROSETCH_STOPPED=" + match.captured().toUtf8() + '\n';
+    } else if (command.contains("python3 -c"))
       output = "ROSETCH_MAPS=[{\"name\":\"room\",\"yaml_path\":\"/maps/room.yaml\"}]\n";
     Q_EMIT completed(0, output, {});
   }

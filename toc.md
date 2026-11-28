@@ -7,3 +7,4 @@
 4. UI Layout and Behavior
     4.1. Drawing
     4.2. Navigation
+5. Strategy

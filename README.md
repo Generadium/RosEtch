@@ -46,7 +46,7 @@ export ROS_DOMAIN_ID=0
 * `container_exec` is the existing host-side Docker exec argument list (for
   example `["docker", "exec"]`, or `["sudo", "-n", "docker", "exec"]`).
   `container` defaults to `MentorPi`. This command must support Docker's `-d`
-  detached execution flag.
+  detached execution flag and `--env` for the session ownership tag.
 * `setup_files` lists the robot's **existing** ROS Humble and workspace setup
   files, in source order. Set `need_compile` to the value used by the installed
   launch: `true` discovers `slam`'s package-share `maps` directory; `false` uses
@@ -70,6 +70,10 @@ export ROS_DOMAIN_ID=0
   service list is ordered BT Navigator, AMCL, map server. Frame names identify the
   robot's actual TF frames. These interfaces remain deployment checks until
   verified on the live robot.
+* `amcl_update_service` optionally identifies AMCL's existing
+  `/request_nomotion_update` service. Without an override, RosEtch uses the
+  namespace of `amcl_pose_topic`. If the service is unavailable, RosEtch still
+  accepts a valid AMCL response to the ordinary RViz pose estimate.
 
 Use synchronized workstation/robot system clocks and `use_sim_time=false`.
 RosEtch's private ROS node explicitly uses system time. Match the RViz fixed
@@ -95,16 +99,25 @@ selecting a map.
    session. Only trinary YAML maps referencing an existing PGM are listed.
 2. The robot starts its existing `navigation navigation.launch.py map:=NAME` in
    detached container execution. Output goes to its ordinary temporary log,
-   `/tmp/rosetch_navigation.log`. No helper scripts are copied to the robot.
+   `/tmp/rosetch_navigation.log`. The launch and its children inherit a unique
+   session tag so RosEtch can stop that launch when RViz closes. No helper scripts
+   are copied to the robot. If the configured navigation action or map server is
+   already discovered, RosEtch asks you to stop the existing launch before
+   selecting a map, rather than starting a competing stack.
 3. Wait for the selected map and navigation server. RosEtch checks the map
    server's `yaml_filename`, a valid map received since this startup, the action
    server, and exposed lifecycle states. Map/action startup has a 30-second steady
    deadline; failure displays `ERROR: Map failed to load` until RViz reloads.
 4. Submit the robot's initial pose with RViz's **2D Pose Estimate** tool. RosEtch
-   requires a subsequent valid AMCL pose timestamp and arrival within 10 steady
-   seconds, plus a map-to-base TF no older than 10 ROS seconds. If AMCL confirmation
-   times out, submit the initial pose again. This accepts the operator's estimate
-   and AMCL update; it does not independently establish localization convergence.
+   uses the same tool, covariance, topic and QoS as the supplied navigation RViz.
+   Confirmation requires a valid map-frame AMCL pose received after the estimate
+   and within 10 steady seconds, with its scan timestamp within 10 ROS seconds
+   of workstation time. The scan timestamp may precede the click. While waiting,
+   RosEtch can request an update through AMCL's existing no-motion service; that
+   service reply alone never confirms localization. A current map-to-base TF is
+   also required. If confirmation fails, the panel explains whether no response,
+   an invalid pose/frame, or a clock mismatch was observed. Check that condition
+   and submit the pose again. This does not independently establish convergence.
 5. Select **Draw Route** (shortcut **D**) and drag with the left button. Release
    finalizes the route. The original sampled drawing stays red; Start submits one
    ordered goal with the robot's default behavior tree.
@@ -129,9 +142,62 @@ without resubmitting it. If the server has forgotten the goal, terminate and rel
 both RosEtch and robot navigation as specified.
 
 Use Stop and wait for its terminal result before closing RViz or removing plugins.
-Shutdown issues only a best-effort cancel for an available handle; closing RViz
-does not confirm that the robot stopped. Goal identity is retained in memory for
-the current session, not across application restarts.
+On normal RViz exit, or when the last RosEtch plugin releases its runtime,
+RosEtch attempts goal cancellation and stops its tagged navigation launch and
+children over the existing SSH connection before disconnecting. Shutdown waits
+for bounded cleanup and escalates signals if owned processes do not exit.
+It leaves the robot container and unrelated processes running. A lost SSH
+connection or forced application termination can prevent cleanup; shutdown
+failures are reported with the session ID. Closing RViz does not establish that
+the physical robot stopped. Goal identity is retained in memory for the current
+session, not across application restarts.
+
+Launches left running by earlier versions have no session tag and require a
+one-time manual stop. On the robot host, identify the old navigation launch with
+`docker exec MentorPi ps -eo pid,ppid,args`, then send SIGINT to that launch's
+PID with `docker exec MentorPi kill -INT <PID>`. Do not stop the container or
+terminate unrelated launches. A surviving `/map` publisher can immediately send
+its previous map to a newly opened RViz because the map uses transient-local QoS.
+
+## Diagnose a route that does not start
+
+Use the workstation shell with the same ROS environment as RViz. The examples
+use the default topic and node names. Substitute the robot's resolved names
+if it uses a namespace. Start this recording before selecting the map so it
+captures localization and the first goal in the same session.
+
+```bash
+ros2 bag record --include-hidden-topics /initialpose /amcl_pose /tf /tf_static \
+  /navigate_through_poses/_action/status /navigate_through_poses/_action/feedback \
+  /plan /cmd_vel_nav /cmd_vel /odom /rosout
+```
+
+1. Select the map and leave **2D Pose Estimate** untouched. In a second shell,
+   run `ros2 param get /amcl set_initial_pose` and
+   `ros2 param get /amcl initial_pose.x` (repeat for `initial_pose.y` and
+   `initial_pose.yaw`). The reference configuration seeds AMCL at map
+   coordinates (0, 0) with zero yaw. This is a configured guess. Compare the
+   RViz estimate with the robot's physical location and heading.
+2. Once the panel says **Set the initial pose**, submit that physical pose.
+   If it stays at **Waiting for AMCL**, check for a newly received map-frame
+   `/amcl_pose` update. AMCL uses the scan timestamp, so its stamp can be earlier
+   than the estimate. Check scan delivery on `/scan_raw`, the configured AMCL
+   update service, and workstation/robot clock synchronization if confirmation
+   fails. A service reply without an AMCL pose is insufficient. If the panel
+   waits for a transform, inspect
+   `ros2 run tf2_ros tf2_echo map base_footprint`.
+3. Once drawing is enabled, draw a short straight route in known free space
+   near the robot. Press **Start** once and note the exact panel message and
+   time. **Goal submission pending** means RosEtch is waiting for a reply.
+   **Navigating** confirms Nav2 accepted the goal. If the robot stays still,
+   check the plan and the robot container's `/tmp/rosetch_navigation.log`
+   around that time. Compare controller output on `/cmd_vel_nav` with smoother
+   output on `/cmd_vel`. If both carry nonzero commands, use
+   `ros2 topic info -v /cmd_vel` to identify the subscriber and compare with
+   odometry. These observations distinguish planning, command delivery, and
+   base response.
+
+Stop the recorder with Ctrl-C after the trial. It prints the bag directory.
 
 ## Tests without a robot
 
@@ -142,7 +208,10 @@ Connection tests substitute a local `ssh` executable; Python tests execute the
 production in-memory discovery program on temporary map fixtures.
 Runtime tests use an in-process fake robot on an isolated ROS domain to check map
 identity, manual localization, ordered goal submission, success, confirmed
-cancellation, rejection, and the three-probe communication watchdog.
+cancellation, rejection, the three-probe communication watchdog, application-exit
+cleanup, and refusal to launch over an existing stack. Shutdown tests execute the
+production cleanup program against local tagged process trees and verify that
+other sessions remain running.
 
 With ROS message headers and GTest available, the core can be tested without RViz
 or Nav2:

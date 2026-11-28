@@ -28,7 +28,7 @@ Visualization Manager:
     - Class: rviz_default_plugins/Marker
       Name: Drawn Route
       Enabled: true
-      Marker Topic:
+      Topic:
         Value: /rosetch/route
         Reliability Policy: Reliable
         Durability Policy: Transient Local
@@ -50,6 +50,9 @@ Visualization Manager:
     - Class: rviz_default_plugins/Interact
     - Class: rviz_default_plugins/MoveCamera
     - Class: rviz_default_plugins/SetInitialPose
+      Covariance x: 0.25
+      Covariance y: 0.25
+      Covariance yaw: 0.06853891909122467
       Topic:
         Value: /initialpose
         Reliability Policy: Reliable

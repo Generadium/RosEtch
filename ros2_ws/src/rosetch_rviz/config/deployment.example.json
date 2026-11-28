@@ -14,6 +14,7 @@
   "marker_topic": "/rosetch/route",
   "amcl_pose_topic": "/amcl_pose",
   "initial_pose_topic": "/initialpose",
+  "amcl_update_service": "/request_nomotion_update",
   "navigation_action": "/navigate_through_poses",
   "map_parameters_service": "/map_server/get_parameters",
   "lifecycle_services": ["/bt_navigator/get_state", "/amcl/get_state", "/map_server/get_state"],

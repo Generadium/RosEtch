@@ -19,6 +19,7 @@
   <depend>action_msgs</depend>
   <depend>rcl_interfaces</depend>
   <depend>lifecycle_msgs</depend>
+  <depend>std_srvs</depend>
   <depend>tf2</depend>
   <depend>tf2_ros</depend>
   <depend>qtbase5-dev</depend>
