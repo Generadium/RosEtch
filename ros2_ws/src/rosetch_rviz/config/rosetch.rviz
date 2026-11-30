@@ -8,12 +8,12 @@ Panels:
 Visualization Manager:
   Class: ""
   Global Options:
-    Background Color: 42; 42; 42
     Fixed Frame: map
+    Background Color: 35; 38; 42
     Frame Rate: 30
   Displays:
     - Class: rviz_default_plugins/Map
-      Name: Saved Map
+      Name: Selected saved map
       Enabled: true
       Alpha: 1
       Draw Behind: true
@@ -23,10 +23,8 @@ Visualization Manager:
         Durability Policy: Transient Local
         History Policy: Keep Last
         Depth: 1
-      Update Topic:
-        Value: ""
     - Class: rviz_default_plugins/Marker
-      Name: Drawn Route
+      Name: Drawn route
       Enabled: true
       Topic:
         Value: /rosetch/route
@@ -35,17 +33,17 @@ Visualization Manager:
         History Policy: Keep Last
         Depth: 1
     - Class: rviz_default_plugins/PoseWithCovariance
-      Name: Robot Localization
+      Name: Robot localization
       Enabled: true
+      Shape: Arrow
+      Alpha: 1
+      Color: 40; 155; 240
       Topic:
         Value: /amcl_pose
         Reliability Policy: Best Effort
         Durability Policy: Volatile
         History Policy: Keep Last
         Depth: 1
-      Shape: Arrow
-      Color: 30; 150; 255
-      Alpha: 1
   Tools:
     - Class: rviz_default_plugins/Interact
     - Class: rviz_default_plugins/MoveCamera
@@ -63,9 +61,9 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz_default_plugins/TopDownOrtho
-      Angle: 0
-      Scale: 50
       Target Frame: map
+      Angle: 0
+      Scale: 60
       X: 0
       Y: 0
 Window Geometry:

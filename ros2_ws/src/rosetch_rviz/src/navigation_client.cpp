@@ -1,661 +1,436 @@
 #include "rosetch_rviz/navigation_client.hpp"
-
-#include <QDir>
 #include <QCoreApplication>
-#include <QMetaObject>
-#include <QDebug>
+#include <QDir>
 #include <action_msgs/msg/goal_status.hpp>
+#include <rcl_interfaces/msg/parameter_type.hpp>
+#include <lifecycle_msgs/msg/state.hpp>
 #include <cmath>
 #include <iomanip>
-#include <lifecycle_msgs/msg/state.hpp>
-#include <rcl_interfaces/msg/parameter_type.hpp>
 #include <sstream>
 
 namespace rosetch_rviz {
 namespace {
-using Clock = RouteModel::Clock;
-using State = RouteModel::State;
-using Pose = geometry_msgs::msg::PoseWithCovarianceStamped;
-int64_t stamp(const builtin_interfaces::msg::Time &v) {
-  return static_cast<int64_t>(v.sec) * 1000000000LL + v.nanosec;
+template<class Service>
+void forget(const std::shared_ptr<rclcpp::Client<Service>> &client,PendingRequest &request) {
+  if (request.active) client->remove_pending_request(request.id);
+  request.active=false; ++request.revision;
 }
-bool validPose(const Pose &p, const QString &frame) {
-  const auto &v = p.pose.pose.position;
-  const auto &q = p.pose.pose.orientation;
-  const double norm = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
-  if (p.header.frame_id != frame.toStdString() || !std::isfinite(v.x) ||
-      !std::isfinite(v.y) || !std::isfinite(v.z) || !std::isfinite(norm) ||
-      std::abs(norm - 1) > 1e-3)
-    return false;
-  for (double value : p.pose.covariance)
-    if (!std::isfinite(value))
-      return false;
-  return true;
-}
-} // namespace
-
-std::shared_ptr<NavigationClient> NavigationClient::acquire(SshWorker *worker) {
-  static std::weak_ptr<NavigationClient> shared;
-  auto runtime = shared.lock();
-  if (!runtime) {
-    runtime.reset(new NavigationClient(worker));
-    shared = runtime;
+QString text(const std::string &value) { return QString::fromStdString(value); }
+QString yamlLabel(YamlState state) {
+  switch (state) {
+    case YamlState::Waiting: return "Waiting for reply";
+    case YamlState::ServiceMissing: return "Service unavailable";
+    case YamlState::Matched: return "Selected path verified";
+    case YamlState::WrongPath: return "Path mismatch";
+    case YamlState::WrongType: return "Invalid parameter type";
+    case YamlState::TimedOut: return "Reply deadline exceeded";
   }
-  return runtime;
+  return "Unknown";
 }
-NavigationClient::NavigationClient(SshWorker *worker)
-    : deployment_(Deployment::load()), connection_(deployment_, this, worker) {
-  auto options = rclcpp::NodeOptions().use_global_arguments(false);
-  options.parameter_overrides({rclcpp::Parameter("use_sim_time", false)});
-  options.arguments(
-      {"--ros-args", "-r", "/tf:=" + deployment_.tf_topic.toStdString(), "-r",
-       "/tf_static:=" + deployment_.tf_static_topic.toStdString()});
-  node_ = std::make_shared<rclcpp::Node>("rosetch_client", options);
-  tf_buffer_ = std::make_unique<tf2_ros::Buffer>(node_->get_clock());
-  tf_listener_ =
-      std::make_unique<tf2_ros::TransformListener>(*tf_buffer_, node_, false);
-  action_ = rclcpp_action::create_client<Action>(
-      node_, deployment_.action.toStdString());
-  result_client_ = node_->create_client<GetResult>(
-      deployment_.action.toStdString() + "/_action/get_result");
-  localization_update_client_ = node_->create_client<std_srvs::srv::Empty>(
-      deployment_.amcl_update_service.toStdString());
-  parameter_client_ = node_->create_client<rcl_interfaces::srv::GetParameters>(
-      deployment_.map_parameters.toStdString());
-  for (size_t i = 0; i < 3; ++i)
-    lifecycle_clients_[i] = node_->create_client<lifecycle_msgs::srv::GetState>(
-        deployment_.lifecycle_services[static_cast<int>(i)].toStdString());
-  const auto latched =
-      rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local();
-  marker_publisher_ = node_->create_publisher<visualization_msgs::msg::Marker>(
-      deployment_.marker_topic.toStdString(), latched);
-  map_subscription_ = node_->create_subscription<nav_msgs::msg::OccupancyGrid>(
-      deployment_.map_topic.toStdString(), latched,
-      [this](nav_msgs::msg::OccupancyGrid::ConstSharedPtr map) {
-        post([this, map] { map_ = map; });
+std::string uuidText(const rclcpp_action::GoalUUID &uuid) {
+  std::ostringstream out; out<<std::hex<<std::setfill('0');
+  for (auto byte:uuid) out<<std::setw(2)<<static_cast<unsigned>(byte);
+  return out.str();
+}
+}
+std::shared_ptr<NavigationClient> NavigationClient::acquire(SshWorker *transport) {
+  static std::weak_ptr<NavigationClient> shared_runtime;
+  if (auto existing=shared_runtime.lock()) return existing;
+  auto created=std::shared_ptr<NavigationClient>(new NavigationClient(transport));
+  shared_runtime=created; return created;
+}
+NavigationClient::NavigationClient(SshWorker *transport)
+  : settings_(Deployment::load()),remote_(settings_,transport),readiness_(settings_.map_frame.toStdString()) {
+  rclcpp::NodeOptions options;
+  options.use_global_arguments(false).parameter_overrides({rclcpp::Parameter("use_sim_time",false)});
+  options.arguments({"--ros-args","-r","/tf:="+settings_.tf_topic.toStdString(),
+    "-r","/tf_static:="+settings_.static_tf_topic.toStdString()});
+  node_=std::make_shared<rclcpp::Node>("rosetch_client",options);
+  transforms_=std::make_unique<tf2_ros::Buffer>(node_->get_clock());
+  listener_=std::make_unique<tf2_ros::TransformListener>(*transforms_,node_,false);
+  actions_=rclcpp_action::create_client<Action>(node_,settings_.action.toStdString());
+  results_=node_->create_client<ResultService>(settings_.action.toStdString()+"/_action/get_result");
+  parameters_=node_->create_client<rcl_interfaces::srv::GetParameters>(settings_.parameters.toStdString());
+  updates_=node_->create_client<std_srvs::srv::Empty>(settings_.update_service.toStdString());
+  for (size_t i=0;i<3;++i)
+    lifecycles_[i]=node_->create_client<lifecycle_msgs::srv::GetState>(settings_.lifecycle[int(i)].toStdString());
+  const auto latched=rclcpp::QoS(1).reliable().transient_local();
+  markers_=node_->create_publisher<visualization_msgs::msg::Marker>(settings_.route_topic.toStdString(),latched);
+  maps_subscription_=node_->create_subscription<nav_msgs::msg::OccupancyGrid>(
+    settings_.map_topic.toStdString(),latched,[this](nav_msgs::msg::OccupancyGrid::ConstSharedPtr map) {
+      const auto received=SteadyClock::now();
+      dispatch([this,map,received] {
+        if (!selected()) return;
+        grid_=map; readiness_.receiveGrid(*map); readiness_.refresh(received);
+        logMapState(); Q_EMIT changed();
       });
-  initial_subscription_ = node_->create_subscription<Pose>(
-      deployment_.initial_pose_topic.toStdString(), rclcpp::QoS(10).reliable(),
-      [this](Pose::ConstSharedPtr p) {
-        const auto received = Clock::now();
-        post([this, p, received] {
-          if (!startup_requested_ || startup_failed_ || !mapLoaded() ||
-              !validPose(*p, deployment_.map_frame) ||
-              received < startup_received_)
-            return;
-          localized_ = false;
-          initial_pending_ = true;
-          initial_received_ = received;
-          initial_deadline_ = received + std::chrono::seconds(10);
-          localization_issue_.clear();
-          clearLocalizationUpdate();
-          localization_probe_.next = received + std::chrono::seconds(1);
-        });
+    });
+  initial_subscription_=node_->create_subscription<Estimate>(settings_.initial_topic.toStdString(),
+    rclcpp::QoS(10).reliable().durability_volatile(),[this](Estimate::ConstSharedPtr pose) {
+      const auto received=SteadyClock::now();
+      dispatch([this,pose,received] {
+        if (readiness_.initialPose(*pose,received)) {
+          forget(updates_,update_request_); update_request_.next=received+std::chrono::seconds(1);
+          Q_EMIT changed();
+        }
       });
-  // Best effort subscriber also matches a reliable AMCL publisher.
-  amcl_subscription_ = node_->create_subscription<Pose>(
-      deployment_.amcl_topic.toStdString(), rclcpp::QoS(10).best_effort(),
-      [this](Pose::ConstSharedPtr p) {
-        const auto received = Clock::now();
-        const auto received_stamp = node_->now().nanoseconds();
-        post([this, p, received, received_stamp] {
-          if (!initial_pending_ || received < initial_received_ ||
-              received > initial_deadline_)
-            return;
-          if (!validPose(*p, deployment_.map_frame)) {
-            localization_issue_ = "AMCL returned an invalid pose or a different map frame.";
-            return;
-          }
-          // AMCL stamps its estimate with the laser scan time, which can
-          // precede the operator's click even when AMCL processed that click.
-          // Require a newly received, recent estimate instead of comparing
-          // the scan timestamp against the initial-pose timestamp.
-          const double age = (received_stamp - stamp(p->header.stamp)) / 1e9;
-          if (std::abs(age) > 10) {
-            localization_issue_ = "AMCL pose time is more than 10 seconds from workstation time. Check clock synchronization.";
-            return;
-          }
-          localized_ = true;
-          initial_pending_ = false;
-          localization_issue_.clear();
-          clearLocalizationUpdate();
-        });
-      });
-  connect(&connection_, &RobotConnection::mapsChanged, this,
-          &NavigationClient::mapsChanged);
-  connect(&connection_, &RobotConnection::statusChanged, this,
-          [this](const QString &s) {
-            remote_status_ = s;
-            Q_EMIT changed();
-          });
-  connect(&connection_, &RobotConnection::startupFinished, this,
-          [this](bool ok) {
-            if (!ok)
-              remote_status_ = "SSH startup failed. Checking ROS readiness "
-                               "until the startup deadline…";
-            Q_EMIT changed();
-          });
-  connect(&timer_, &QTimer::timeout, this, &NavigationClient::tick);
-  connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit,
-          this, &NavigationClient::shutdown);
-  executor_.add_node(node_);
-  thread_ = std::thread([this] {
-    try {
-      executor_.spin();
-    } catch (const std::exception &e) {
-      const auto message = std::string(e.what());
-      post([this, message] {
-        communication_lost_ = true;
-        model_.connectionLost();
-        remote_status_ = QString::fromStdString(message);
+    });
+  amcl_subscription_=node_->create_subscription<Estimate>(settings_.amcl_topic.toStdString(),
+    rclcpp::QoS(10).best_effort().durability_volatile(),[this](Estimate::ConstSharedPtr pose) {
+      const auto received=SteadyClock::now(); const auto ros_receipt=node_->now().nanoseconds();
+      dispatch([this,pose,received,ros_receipt] {
+        if (readiness_.amclPose(*pose,received,ros_receipt)) forget(updates_,update_request_);
         Q_EMIT changed();
+      });
+    });
+  connect(&remote_,&RobotConnection::changed,this,&NavigationClient::changed);
+  connect(&remote_,&RobotConnection::mapsChanged,this,&NavigationClient::mapsChanged);
+  connect(&remote_,&RobotConnection::launchFinished,this,[this](bool success) {
+    if (!success) RCLCPP_WARN(node_->get_logger(),"SSH launch request failed: %s; ROS verification continues until its deadline",
+      remote_.detail().toUtf8().constData());
+    Q_EMIT changed();
+  });
+  connect(&pulse_,&QTimer::timeout,this,&NavigationClient::tick);
+  if (auto *app=QCoreApplication::instance())
+    connect(app,&QCoreApplication::aboutToQuit,this,&NavigationClient::shutdown);
+  executor_.add_node(node_);
+  spin_thread_=std::thread([this] {
+    try { executor_.spin(); }
+    catch (const std::exception &error) {
+      const std::string reason=error.what();
+      dispatch([this,reason] {
+        readiness_.communication_lost=true; ++readiness_.communication_epoch;
+        route_.loseCommunication(); notice_="ROS executor stopped: "+text(reason); Q_EMIT changed();
       });
     }
   });
-  timer_.start(100);
-  remote_status_ = "Enter the Pi connection details and select Connect.";
+  pulse_.start(100);
+  // SIGINT/SIGTERM shut ROS down before Qt necessarily emits aboutToQuit.
+  // Only the thread-safe remote cleanup runs on ROS's signal handling thread;
+  // Qt timers, the executor and other GUI-owned state are finalized on shutdown().
+  ros_shutdown_callback_=node_->get_node_base_interface()->get_context()->add_pre_shutdown_callback([this] {
+    closing_=true;
+    cleanupRemoteSession();
+  });
 }
 NavigationClient::~NavigationClient() {
+  node_->get_node_base_interface()->get_context()->remove_pre_shutdown_callback(ros_shutdown_callback_);
   shutdown();
 }
-void NavigationClient::shutdown() {
-  if (shutting_down_)
-    return;
-  shutting_down_ = true;
-  timer_.stop();
-  // Never claim shutdown has stopped a robot. Normal operation uses Stop and
-  // waits for a terminal result BEFORE closing RViz. A final request is best
-  // effort only.
-  if (model_.unresolved()) {
-    RCLCPP_WARN(node_->get_logger(),
-                "RViz is closing with unresolved navigation. Cancellation is "
-                "not confirmed.");
-    if (handle_) {
-      try {
-        action_->async_cancel_goal(handle_);
-      } catch (const std::exception &) {
-      }
-    }
-  }
-  connection_.shutdownNavigation();
-  executor_.cancel();
-  if (thread_.joinable())
-    thread_.join();
-  executor_.remove_node(node_);
+void NavigationClient::dispatch(std::function<void()> work) {
+  QMetaObject::invokeMethod(this,[this,work=std::move(work)] {if (!closing_) work();},Qt::QueuedConnection);
 }
-void NavigationClient::connectToRobot(
-    const QString &host,
-    int port,
-    const QString &username,
-    const QString &password) {
-  if (shutting_down_)
-    return;
-  if (startup_requested_ || model_.unresolved()) {
-    remote_status_ = "Cannot reconnect while navigation is active or a map is selected.";
-    Q_EMIT changed();
-    return;
-  }
-  connection_.connectToRobot(host, port, username, password);
+bool NavigationClient::canConnect() const {
+  return !closing_ && !selected() && !route_.unresolved() && remote_.idle();
 }
-void NavigationClient::post(std::function<void()> callback) {
-  QMetaObject::invokeMethod(this, std::move(callback), Qt::QueuedConnection);
+bool NavigationClient::canDraw() const {
+  return !closing_ && readiness_.ready() && route_.state()==RouteState::Empty;
+}
+void NavigationClient::connectToRobot(Credentials credentials) {
+  if (!canConnect()) return;
+  notice_.clear(); remote_.connectToRobot(std::move(credentials));
 }
 void NavigationClient::selectMap(int index) {
-  if (shutting_down_ || startup_requested_ || index < 0 ||
-      static_cast<size_t>(index) >= maps().size())
-    return;
-  if (action_->action_server_is_ready() || parameter_client_->service_is_ready()) {
-    remote_status_ = "Navigation or a map server is already running. Stop the previous navigation launch, then select a map.";
-    Q_EMIT mapsChanged();
-    Q_EMIT changed();
-    return;
+  if (closing_ || selected() || !remote_.idle() || !remote_.connected() || index<0 ||
+      static_cast<size_t>(index)>=maps().size()) return;
+  if (actions_->action_server_is_ready() || parameters_->service_is_ready()) {
+    notice_="Navigation or a map server is already running. Stop the previous navigation launch, then select a map.";
+    Q_EMIT mapsChanged(); Q_EMIT changed(); return;
   }
-  selected_ = maps()[static_cast<size_t>(index)];
-  model_.selected_map = selected_.name.toStdString();
-  startup_requested_ = true;
-  startup_stamp_ = node_->now().nanoseconds();
-  startup_received_ = Clock::now();
-  startup_deadline_ = startup_received_ + std::chrono::seconds(30);
-  yaml_verified_ = localized_ = initial_pending_ = false;
-  map_.reset();
-  connection_.startNavigation(selected_);
+  selected_=maps()[static_cast<size_t>(index)];
+  readiness_.select(QDir::cleanPath(selected_.yaml).toStdString(),node_->now().nanoseconds(),SteadyClock::now());
+  grid_.reset(); notice_.clear();
+  remote_.launch(selected_);
+  RCLCPP_INFO(node_->get_logger(),"Selected map '%s'; expected robot YAML '%s'; parameter service '%s'; startup budget 30 s",
+    selected_.name.toUtf8().constData(),readiness_.expected_yaml.c_str(),settings_.parameters.toUtf8().constData());
   Q_EMIT changed();
-}
-bool NavigationClient::mapLoaded() const {
-  return yaml_verified_ && map_ &&
-         map_->header.frame_id == deployment_.map_frame.toStdString() &&
-         stamp(map_->info.map_load_time) >= startup_stamp_ &&
-         RouteProcessor::validMap(*map_);
-}
-bool NavigationClient::currentTransform() const {
-  try {
-    const auto transform = tf_buffer_->lookupTransform(
-        deployment_.map_frame.toStdString(),
-        deployment_.base_frame.toStdString(), tf2::TimePointZero);
-    const double age =
-        (node_->now().nanoseconds() - stamp(transform.header.stamp)) / 1e9;
-    const auto &p = transform.transform.translation;
-    const auto &q = transform.transform.rotation;
-    double norm = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
-    return age >= 0 && age <= 10 && std::isfinite(p.x) && std::isfinite(p.y) &&
-           std::isfinite(p.z) && std::isfinite(norm) &&
-           std::abs(norm - 1) <= 1e-3;
-  } catch (const tf2::TransformException &) {
-    return false;
-  }
 }
 QString NavigationClient::status() const {
-  if (model_.unresolved() ||
-      (model_.canReset() && model_.state != State::Finalized))
-    return QString::fromStdString(model_.message);
-  if (startup_failed_)
-    return "ERROR: Map failed to load";
-  if (!startup_requested_)
-    return remote_status_;
-  if (!mapLoaded())
-    return "Waiting for the selected map and map_server.yaml_filename…";
-  if (!model_.server_available)
-    return "Selected map loaded. Waiting for navigation action server…";
-  if (communication_lost_)
-    return "ROS communication unavailable. Waiting for BT Navigator…";
-  if (!lifecycle_active_[0] || !lifecycle_active_[1] || !lifecycle_active_[2])
-    return "Waiting for navigation lifecycle readiness…";
-  if (!localized_) {
-    if (!initial_pending_ && !localization_issue_.isEmpty())
-      return "Initial pose was not confirmed. " + localization_issue_ +
-             " Set 2D Pose Estimate again.";
-    return initial_pending_
-               ? "Waiting for AMCL to confirm the initial pose…"
-               : "Set the initial pose using RViz 2D Pose Estimate.";
+  if (!selected()) return notice_.isEmpty()?remote_.detail():notice_;
+  if (route_.state()!=RouteState::Empty && route_.state()!=RouteState::Finalized)
+    return text(route_.message());
+  if (readiness_.phase==StartupPhase::Failed) {
+    const QString reason=!failure_detail_.isEmpty()?failure_detail_:
+      readiness_.mapVerified()?"Map and action readiness were not verified before the startup deadline":text(readiness_.mapReason());
+    return "ERROR: Map failed to load\n"+reason+"\nReload RViz after resolving the reported condition.";
   }
-  if (!currentTransform())
-    return "Waiting for a current map-to-base transform…";
-  if (!model_.message.empty())
-    return QString::fromStdString(model_.message);
-  return "Localized and ready. Select Draw Route and drag on the map.";
+  if (!readiness_.ready()) return text(readiness_.readinessReason());
+  return route_.state()==RouteState::Finalized?text(route_.message()):text(readiness_.readinessReason());
+}
+QString NavigationClient::diagnostic() const {
+  return QString("Map parameter service: %1\nExpected YAML (robot container): %2\nReturned YAML: %3\n"
+    "YAML verification state: %4\nMap condition: %5\nSelection ROS ns: %6\nMap-load ROS ns: %7\n"
+    "Action available: %8\nLifecycle BT/AMCL/map: %9/%10/%11\nCommunication lost: %12\nTF valid: %13")
+    .arg(settings_.parameters,text(readiness_.expected_yaml),text(readiness_.observed_yaml))
+    .arg(yamlLabel(readiness_.yaml)).arg(text(readiness_.grid_issue))
+    .arg(qlonglong(readiness_.selection_ros_ns)).arg(qlonglong(readiness_.map_load_ns)).arg(readiness_.action_available)
+    .arg(readiness_.lifecycle[0]).arg(readiness_.lifecycle[1]).arg(readiness_.lifecycle[2])
+    .arg(readiness_.communication_lost).arg(readiness_.transform_valid);
+}
+void NavigationClient::logMapState() {
+  if (!selected()) return;
+  const QString current=text(readiness_.mapReason());
+  if (current==last_map_diagnostic_) return;
+  last_map_diagnostic_=current;
+  if (readiness_.mapVerified()) RCLCPP_INFO(node_->get_logger(),"Selected YAML and occupancy grid verified: %s",readiness_.expected_yaml.c_str());
+  else RCLCPP_INFO(node_->get_logger(),"Map verification: %s (service %s)",current.toUtf8().constData(),settings_.parameters.toUtf8().constData());
+}
+bool NavigationClient::validateTransform() const {
+  try {
+    const auto transform=transforms_->lookupTransform(settings_.map_frame.toStdString(),settings_.base_frame.toStdString(),tf2::TimePointZero);
+    const auto &v=transform.transform.translation; const auto &q=transform.transform.rotation;
+    const double norm=q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w;
+    const long double age=static_cast<long double>(node_->now().nanoseconds())-nanoseconds(transform.header.stamp);
+    return std::abs(age)<=10000000000.L && std::isfinite(v.x) && std::isfinite(v.y) &&
+      std::isfinite(v.z) && std::isfinite(norm) && std::abs(norm-1)<=0.001;
+  } catch (const tf2::TransformException &) { return false; }
 }
 void NavigationClient::tick() {
-  if (shutting_down_)
-    return;
-  const auto now = Clock::now();
-  model_.server_available = action_->action_server_is_ready();
-  model_.tick(now);
-  if (startup_requested_ && !startup_failed_) {
-    probeParameters(now);
-    for (size_t i = 0; i < 3; ++i)
-      probeLifecycle(i, now);
-    if (!startup_complete_) {
-      if (now >= startup_deadline_) {
-        qWarning() << "RosEtch startup deadline reached";
-        qWarning() << "Selected YAML:" << selected_.yaml_path;
-        qWarning() << "YAML filename verified:" << yaml_verified_;
-        qWarning() << "Map parameter service available:"
-           << parameter_client_->service_is_ready();
-        qWarning() << "Map message received:" << bool(map_);
-        qWarning() << "Navigation action server available:"
-             << model_.server_available;
-        qWarning() << "Selection timestamp (ns):" << startup_stamp_;
-
-        if (map_) {
-          qWarning() << "Map frame:"
-               << QString::fromStdString(map_->header.frame_id);
-          qWarning() << "Expected frame:" << deployment_.map_frame;
-          qWarning() << "Map-load timestamp (ns):"
-               << stamp(map_->info.map_load_time);
-          qWarning() << "Occupancy grid valid:"
-               << RouteProcessor::validMap(*map_);
-      }
-
-      startup_failed_ = true;
-    } else if (mapLoaded() && model_.server_available) {
-      startup_complete_ = true;
-    }
-    }
+  if (closing_) return;
+  const auto now=SteadyClock::now();
+  readiness_.action_available=actions_->action_server_is_ready();
+  readiness_.transform_valid=validateTransform();
+  route_.expire(now);
+  if (selected() && readiness_.phase!=StartupPhase::Failed) {
+    pollYaml(now);
+    for (size_t i=0;i<3;++i) pollLifecycle(i,now);
   }
-  if (initial_pending_) {
-    if (now > initial_deadline_) {
-      initial_pending_ = false;
-      clearLocalizationUpdate();
-      if (localization_issue_.isEmpty())
-        localization_issue_ = "No AMCL pose arrived within 10 seconds. Check LiDAR data and ROS communication.";
-    } else {
-      requestLocalizationUpdate(now);
-    }
+  readiness_.refresh(now);
+  if (!failure_reported_ && readiness_.phase==StartupPhase::Failed) {
+    failure_reported_=true;
+    failure_detail_=!readiness_.mapVerified()?text(readiness_.mapReason()):
+      !readiness_.action_available?"Navigation action server did not become available":
+      "Map and action readiness were not verified before the startup deadline";
+    RCLCPP_ERROR(node_->get_logger(),"ERROR: Map failed to load: %s\n%s",
+      failure_detail_.toUtf8().constData(),diagnostic().toUtf8().constData());
   }
-  model_.ready =
-      startup_complete_ && !startup_failed_ && mapLoaded() && localized_ &&
-      model_.server_available && !communication_lost_ && lifecycle_active_[0] &&
-      lifecycle_active_[1] && lifecycle_active_[2] && currentTransform();
-  if (model_.state == State::Unknown && model_.has_handle &&
-      !communication_lost_ && model_.server_available)
-    recoverResult(now);
-  Q_EMIT changed();
+  pollNoMotion(now);
+  if (readiness_.communication_epoch!=observed_communication_epoch_) {
+    observed_communication_epoch_=readiness_.communication_epoch;
+    route_.loseCommunication(); forget(results_,recovery_request_); recovery_exhausted_=false;
+  }
+  if (route_.state()==RouteState::Unknown && goal_ && readiness_.action_available && !readiness_.communication_lost)
+    pollResult();
+  logMapState(); Q_EMIT changed();
 }
-void NavigationClient::clearLocalizationUpdate() {
-  auto &p = localization_probe_;
-  if (p.waiting)
-    localization_update_client_->remove_pending_request(p.request_id);
-  p.waiting = false;
-  ++p.generation;
-}
-void NavigationClient::requestLocalizationUpdate(Clock::time_point now) {
-  auto &p = localization_probe_;
-  if (p.waiting && now >= p.deadline)
-    clearLocalizationUpdate();
-  if (p.waiting || now < p.next ||
-      !localization_update_client_->service_is_ready())
-    return;
-  // A stationary AMCL filter need not publish another pose after its first
-  // scan. This existing service requests a sensor update without moving the
-  // robot or changing the submitted initial estimate. Its reply is not pose
-  // confirmation; only the AMCL subscription above can confirm localization.
-  p.waiting = true;
-  p.deadline = now + std::chrono::seconds(2);
-  p.next = p.deadline;
-  const auto generation = ++p.generation;
+void NavigationClient::pollYaml(Instant now) {
+  auto &slot=yaml_request_;
+  if (slot.active && now>=slot.due) {
+    forget(parameters_,slot); readiness_.yaml=YamlState::TimedOut;
+  }
+  if (slot.active || now<slot.next) return;
+  if (!parameters_->service_is_ready()) {readiness_.yaml=YamlState::ServiceMissing; return;}
+  slot.active=true;
+  // The specification gives YAML verification the overall startup budget.
+  // A single slow response is kept pending instead of being discarded every
+  // two seconds. Subsequent monitoring requests get a separate ten-second bound.
+  slot.due=readiness_.phase==StartupPhase::Starting?readiness_.startup_deadline:now+std::chrono::seconds(10);
+  const auto revision=++slot.revision;
+  auto request=std::make_shared<rcl_interfaces::srv::GetParameters::Request>();
+  request->names.push_back("yaml_filename");
   try {
-    auto future = localization_update_client_->async_send_request(
-        std::make_shared<std_srvs::srv::Empty::Request>(),
-        [this, generation](rclcpp::Client<std_srvs::srv::Empty>::SharedFuture) {
-          post([this, generation] {
-            if (generation == localization_probe_.generation)
-              localization_probe_.waiting = false;
-          });
-        });
-    p.request_id = future.request_id;
-  } catch (const std::exception &) {
-    p.waiting = false;
-    localization_issue_ = "Unable to request an AMCL update. Check ROS communication.";
+    const auto pending=parameters_->async_send_request(request,[this,revision](
+        rclcpp::Client<rcl_interfaces::srv::GetParameters>::SharedFuture future) {
+      const auto response=future.get(); const auto received=SteadyClock::now();
+      dispatch([this,revision,response,received] {
+        auto &slot=yaml_request_;
+        if (slot.revision!=revision || !slot.active) return;
+        slot.active=false; slot.next=received+std::chrono::seconds(2);
+        if (received>slot.due) readiness_.yaml=YamlState::TimedOut;
+        else if (response->values.size()!=1 || response->values.front().type!=rcl_interfaces::msg::ParameterType::PARAMETER_STRING)
+          readiness_.yaml=YamlState::WrongType;
+        else {
+          readiness_.observed_yaml=response->values.front().string_value;
+          const auto clean=QDir::cleanPath(text(readiness_.observed_yaml));
+          readiness_.yaml=clean==text(readiness_.expected_yaml)?YamlState::Matched:YamlState::WrongPath;
+        }
+        readiness_.refresh(received); logMapState(); Q_EMIT changed();
+      });
+    });
+    slot.id=pending.request_id;
+  } catch (const std::exception &error) {
+    slot.active=false; slot.next=now+std::chrono::seconds(2); readiness_.yaml=YamlState::ServiceMissing;
+    RCLCPP_WARN(node_->get_logger(),"Map parameter request failed: %s",error.what());
   }
 }
-void NavigationClient::probeParameters(Clock::time_point now) {
-  auto &p = parameter_probe_;
-  if (p.waiting && now >= p.deadline) {
-    parameter_client_->remove_pending_request(p.request_id);
-    p.waiting = false;
-    ++p.generation;
-    yaml_verified_ = false;
-  }
-  if (!parameter_client_->service_is_ready()) {
-    yaml_verified_ = false;
-    return;
-  }
-  if (p.waiting || now < p.next)
-    return;
-  p.waiting = true;
-  p.deadline = now + std::chrono::seconds(2);
-  p.next = now + std::chrono::seconds(2);
-  const auto generation = ++p.generation;
-  auto request =
-      std::make_shared<rcl_interfaces::srv::GetParameters::Request>();
-  request->names = {"yaml_filename"};
-  auto future = parameter_client_->async_send_request(
-      request,
-      [this, generation](
-          rclcpp::Client<rcl_interfaces::srv::GetParameters>::SharedFuture
-              reply) {
-        const auto response = reply.get();
-        post([this, generation, response] {
-          if (generation != parameter_probe_.generation)
-            return;
-          parameter_probe_.waiting = false;
-          yaml_verified_ =
-              response->values.size() == 1 &&
-              response->values[0].type ==
-                  rcl_interfaces::msg::ParameterType::PARAMETER_STRING &&
-              QDir::cleanPath(
-                  QString::fromStdString(response->values[0].string_value)) ==
-                  QDir::cleanPath(selected_.yaml_path);
+void NavigationClient::pollLifecycle(size_t index,Instant now) {
+  auto &slot=life_requests_[index]; auto client=lifecycles_[index];
+  if (slot.active && now>=slot.due) {forget(client,slot); readiness_.lifecycleTimeout(index);}
+  if (now<slot.next || slot.active) return;
+  slot.next=now+std::chrono::seconds(2);
+  if (index>0 && !client->service_is_ready()) {readiness_.lifecycle[index]=true; return;}
+  slot.active=true; slot.due=now+std::chrono::seconds(2);
+  const auto revision=++slot.revision;
+  try {
+    const auto pending=client->async_send_request(std::make_shared<lifecycle_msgs::srv::GetState::Request>(),
+      [this,index,revision](rclcpp::Client<lifecycle_msgs::srv::GetState>::SharedFuture future) {
+        const auto response=future.get(); const auto received=SteadyClock::now();
+        dispatch([this,index,revision,response,received] {
+          auto &slot=life_requests_[index];
+          if (!slot.active || revision!=slot.revision) return;
+          slot.active=false;
+          if (received>slot.due) readiness_.lifecycleTimeout(index);
+          else readiness_.lifecycleReply(index,response->current_state.id==lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
         });
       });
-  p.request_id = future.request_id;
+    slot.id=pending.request_id;
+  } catch (const std::exception &) {slot.active=false; readiness_.lifecycleTimeout(index);}
 }
-void NavigationClient::probeLifecycle(size_t index, Clock::time_point now) {
-  auto &p = lifecycle_probes_[index];
-  auto client = lifecycle_clients_[index];
-  auto failure = [&] {
-    lifecycle_active_[index] = false;
-    if (index == 0 && ++missed_probes_ >= 3 && !communication_lost_) {
-      communication_lost_ = true;
-      model_.connectionLost();
-      // A lost transport may have dropped the recovery request. Retry only on a
-      // new reconnection, rather than accumulating result requests on the
-      // server.
-      if (result_probe_.waiting)
-        result_client_->remove_pending_request(result_probe_.request_id);
-      result_probe_.waiting = false;
-      ++result_probe_.generation;
-      result_probe_.next = now;
-    }
-  };
-  if (p.waiting && now >= p.deadline) {
-    client->remove_pending_request(p.request_id);
-    p.waiting = false;
-    ++p.generation;
-    failure();
-  }
-  if (p.waiting || now < p.next)
-    return;
-  p.next = now + std::chrono::seconds(2);
-  // Optional AMCL/map lifecycle inspection when exposed. The BT service is the
-  // specified watchdog, and requests still get a full two-second reply
-  // deadline.
-  if (index > 0 && !client->service_is_ready()) {
-    lifecycle_active_[index] = true;
-    return;
-  }
-  p.waiting = true;
-  p.deadline = now + std::chrono::seconds(2);
-  const auto generation = ++p.generation;
-  auto future = client->async_send_request(
-      std::make_shared<lifecycle_msgs::srv::GetState::Request>(),
-      [this, index, generation](
-          rclcpp::Client<lifecycle_msgs::srv::GetState>::SharedFuture reply) {
-        const auto response = reply.get();
-        post([this, index, generation, response] {
-          if (generation != lifecycle_probes_[index].generation)
-            return;
-          lifecycle_probes_[index].waiting = false;
-          lifecycle_active_[index] =
-              response->current_state.id ==
-              lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
-          if (index == 0) {
-            missed_probes_ = 0;
-            communication_lost_ = false;
-          }
-        });
+void NavigationClient::pollNoMotion(Instant now) {
+  auto &slot=update_request_;
+  if (!readiness_.initial_received) {if (slot.active) forget(updates_,slot); return;}
+  if (slot.active && now>=slot.due) forget(updates_,slot);
+  if (slot.active || now<slot.next || !updates_->service_is_ready()) return;
+  slot.active=true; slot.due=now+std::chrono::seconds(2); slot.next=slot.due;
+  const auto revision=++slot.revision;
+  try {
+    const auto pending=updates_->async_send_request(std::make_shared<std_srvs::srv::Empty::Request>(),
+      [this,revision](rclcpp::Client<std_srvs::srv::Empty>::SharedFuture) {
+        dispatch([this,revision] {if (update_request_.revision==revision) update_request_.active=false;});
       });
-  p.request_id = future.request_id;
+    slot.id=pending.request_id;
+  } catch (const std::exception &) {slot.active=false;}
+}
+bool NavigationClient::beginStroke(const Point &point) {
+  tick();
+  if (!route_.begin(point,canDraw())) return false;
+  publishRoute(); return true;
+}
+void NavigationClient::sampleStroke(const Point &point,bool released) {
+  if (closing_) return;
+  if (!readiness_.ready()) route_.interrupt();
+  else route_.sample(point,released);
+  publishRoute();
+}
+void NavigationClient::finishStroke() {
+  if (closing_) return;
+  if (grid_ && readiness_.ready()) route_.finish(*grid_); else route_.interrupt();
+  publishRoute();
+}
+void NavigationClient::interruptStroke() {
+  if (closing_) return;
+  route_.interrupt(); publishRoute();
 }
 void NavigationClient::start() {
-  if (shutting_down_)
-    return;
-  // Refresh all cached readiness gates immediately at the user's click.
+  if (closing_) return;
   tick();
-  if (!model_.submit())
-    return;
-  Action::Goal goal;
-  goal.poses = model_.submitted;
-  for (auto &pose : goal.poses)
-    pose.header.stamp = node_->now();
-  goal.behavior_tree.clear();
-  const auto generation = ++goal_generation_;
-  rclcpp_action::Client<Action>::SendGoalOptions options;
-  options.goal_response_callback = [this,
-                                    generation](Handle::SharedPtr handle) {
-    post([this, generation, handle] {
-      if (generation != goal_generation_ || !model_.unresolved())
-        return;
-      handle_ = handle;
-      if (handle_) {
-        std::ostringstream id;
-        for (auto byte : handle_->get_goal_id())
-          id << std::hex << std::setw(2) << std::setfill('0')
-             << static_cast<unsigned>(byte);
-        model_.goal_id = id.str();
-      }
-      if (model_.accepted(static_cast<bool>(handle_)))
-        cancelGoal();
+  if (!grid_ || !route_.prepare(*grid_,readiness_.ready(),SteadyClock::now())) {Q_EMIT changed(); return;}
+  Action::Goal request; request.poses=route_.submitted(); request.behavior_tree.clear();
+  for (auto &pose:request.poses) pose.header.stamp=node_->now();
+  const auto revision=++goal_revision_;
+  rclcpp_action::Client<Action>::SendGoalOptions callbacks;
+  callbacks.goal_response_callback=[this,revision](GoalHandle::SharedPtr handle) {
+    const auto received=SteadyClock::now();
+    dispatch([this,revision,handle,received] {
+      if (revision!=goal_revision_ || !route_.unresolved()) return;
+      goal_=handle;
+      if (route_.accept(handle?uuidText(handle->get_goal_id()):std::string(),received)) sendCancellation();
       Q_EMIT changed();
     });
   };
-  options.feedback_callback =
-      [this,
-       generation](Handle::SharedPtr,
-                   const std::shared_ptr<const Action::Feedback> feedback) {
-        post([this, generation, feedback] {
-          if (generation == goal_generation_ && model_.state == State::Active)
-            model_.message =
-                "Navigating… " +
-                std::to_string(feedback->number_of_poses_remaining) +
-                " waypoints remaining.";
-        });
-      };
-  options.result_callback = [this, generation](const Handle::WrappedResult &r) {
-    post([this, generation, code = r.code] {
-      if (generation != goal_generation_)
-        return;
+  callbacks.feedback_callback=[this,revision](GoalHandle::SharedPtr,std::shared_ptr<const Action::Feedback> feedback) {
+    dispatch([this,revision,feedback] {if (revision==goal_revision_) {route_.feedback(feedback->number_of_poses_remaining); Q_EMIT changed();}});
+  };
+  callbacks.result_callback=[this,revision](const GoalHandle::WrappedResult &result) {
+    dispatch([this,revision,code=result.code] {
+      if (revision!=goal_revision_) return;
       switch (code) {
-      case rclcpp_action::ResultCode::SUCCEEDED:
-        model_.terminal(State::Succeeded);
-        break;
-      case rclcpp_action::ResultCode::CANCELED:
-        model_.terminal(State::Canceled);
-        break;
-      case rclcpp_action::ResultCode::ABORTED:
-        model_.terminal(State::Aborted);
-        break;
-      default:
-        model_.connectionLost();
-        break;
+        case rclcpp_action::ResultCode::SUCCEEDED: terminal(RouteState::Succeeded); break;
+        case rclcpp_action::ResultCode::CANCELED: terminal(RouteState::Canceled); break;
+        case rclcpp_action::ResultCode::ABORTED: terminal(RouteState::Aborted); break;
+        default: route_.loseCommunication(); Q_EMIT changed(); break;
       }
-      Q_EMIT changed();
     });
   };
-  try {
-    action_->async_send_goal(goal, options);
-  } catch (const std::exception &) {
-    model_.connectionLost();
+  try {actions_->async_send_goal(request,callbacks);}
+  catch (const std::exception &error) {
+    route_.loseCommunication(); RCLCPP_ERROR(node_->get_logger(),"Goal submission outcome unknown: %s",error.what());
   }
   Q_EMIT changed();
 }
 void NavigationClient::stop() {
-  if (model_.stop())
-    cancelGoal();
+  if (closing_) return;
+  readiness_.action_available=actions_->action_server_is_ready();
+  if (route_.requestStop(readiness_.action_available,SteadyClock::now())) sendCancellation();
   Q_EMIT changed();
 }
-void NavigationClient::cancelGoal() {
-  if (!handle_)
-    return;
-  const auto generation = goal_generation_, attempt = ++cancel_generation_;
+void NavigationClient::sendCancellation() {
+  if (!goal_) return;
+  const auto revision=goal_revision_,attempt=++cancel_revision_;
   try {
-    action_->async_cancel_goal(
-        handle_,
-        [this, generation, attempt](
-            rclcpp_action::Client<Action>::CancelResponse::SharedPtr response) {
-          post([this, generation, attempt, response] {
-            if (generation != goal_generation_ ||
-                attempt != cancel_generation_ || !model_.unresolved())
-              return;
-            bool accepted = false;
-            for (const auto &goal : response->goals_canceling)
-              if (handle_ && goal.goal_id.uuid == handle_->get_goal_id())
-                accepted = true;
-            model_.cancelResponse(response->return_code == 0 && accepted);
-            Q_EMIT changed();
-          });
-        });
-  } catch (const std::exception &) {
-    model_.connectionLost();
-  }
-}
-void NavigationClient::recoverResult(Clock::time_point now) {
-  auto &p = result_probe_;
-  // GetResult is a long poll: an active goal responds only at termination.
-  // Keep one request outstanding; the lifecycle watchdog handles reconnection.
-  if (p.waiting || now < p.next || !result_client_->service_is_ready() ||
-      !handle_)
-    return;
-  p.waiting = true;
-  p.deadline = now + std::chrono::seconds(2);
-  p.next = now + std::chrono::seconds(2);
-  const auto generation = ++p.generation, goal = goal_generation_;
-  auto request = std::make_shared<GetResult::Request>();
-  request->goal_id.uuid = handle_->get_goal_id();
-  auto future = result_client_->async_send_request(
-      request,
-      [this, generation, goal](rclcpp::Client<GetResult>::SharedFuture reply) {
-        const auto response = reply.get();
-        post([this, generation, goal, response] {
-          if (generation != result_probe_.generation ||
-              goal != goal_generation_)
-            return;
-          result_probe_.waiting = false;
-          result_probe_.next = Clock::time_point::max();
-          result(response->status);
-        });
+    actions_->async_cancel_goal(goal_,[this,revision,attempt](rclcpp_action::Client<Action>::CancelResponse::SharedPtr response) {
+      dispatch([this,revision,attempt,response] {
+        if (revision!=goal_revision_ || attempt!=cancel_revision_ || !route_.unresolved()) return;
+        bool included=false;
+        for (const auto &info:response->goals_canceling)
+          if (goal_ && info.goal_id.uuid==goal_->get_goal_id()) included=true;
+        route_.cancelReply(response->return_code==0 && included); Q_EMIT changed();
       });
-  p.request_id = future.request_id;
+    });
+  } catch (const std::exception &) {route_.loseCommunication();}
 }
-void NavigationClient::result(int8_t status) {
-  if (!model_.unresolved())
-    return;
-  using Status = action_msgs::msg::GoalStatus;
-  switch (status) {
-  case Status::STATUS_SUCCEEDED:
-    model_.terminal(State::Succeeded);
-    break;
-  case Status::STATUS_CANCELED:
-    model_.terminal(State::Canceled);
-    break;
-  case Status::STATUS_ABORTED:
-    model_.terminal(State::Aborted);
-    break;
-  case Status::STATUS_UNKNOWN:
-    model_.message = "Execution unknown. Goal recovery unavailable; terminate "
-                     "and reload both RosEtch and robot navigation.";
-    break;
-  default:
-    break;
-  }
-  Q_EMIT changed();
+void NavigationClient::terminal(RouteState state) {
+  route_.resolve(state); forget(results_,recovery_request_); Q_EMIT changed();
+}
+void NavigationClient::pollResult() {
+  auto &slot=recovery_request_;
+  if (slot.active || recovery_exhausted_ || !results_->service_is_ready()) return;
+  slot.active=true; const auto revision=++slot.revision,goal_revision=goal_revision_;
+  auto request=std::make_shared<ResultService::Request>(); request->goal_id.uuid=goal_->get_goal_id();
+  try {
+    const auto pending=results_->async_send_request(request,[this,revision,goal_revision](rclcpp::Client<ResultService>::SharedFuture future) {
+      const auto response=future.get();
+      dispatch([this,revision,goal_revision,response] {
+        if (revision!=recovery_request_.revision || goal_revision!=goal_revision_ || !route_.unresolved()) return;
+        recovery_request_.active=false;
+        using Status=action_msgs::msg::GoalStatus;
+        switch (response->status) {
+          case Status::STATUS_SUCCEEDED: terminal(RouteState::Succeeded); break;
+          case Status::STATUS_CANCELED: terminal(RouteState::Canceled); break;
+          case Status::STATUS_ABORTED: terminal(RouteState::Aborted); break;
+          case Status::STATUS_UNKNOWN: recovery_exhausted_=true; route_.reportUnknownGoal(); break;
+          default: recovery_exhausted_=true; break;
+        }
+        Q_EMIT changed();
+      });
+    });
+    slot.id=pending.request_id;
+  } catch (const std::exception &) {slot.active=false;}
 }
 void NavigationClient::reset() {
-  if (!model_.reset())
-    return;
-  ++goal_generation_;
-  ++cancel_generation_;
-  handle_.reset();
-  if (result_probe_.waiting)
-    result_client_->remove_pending_request(result_probe_.request_id);
-  result_probe_.waiting = false;
-  ++result_probe_.generation;
-  result_probe_.next = Clock::time_point{};
-  visualization_msgs::msg::Marker marker;
-  marker.header.frame_id = deployment_.map_frame.toStdString();
-  marker.header.stamp = node_->now();
-  marker.ns = "route_marker";
-  marker.id = 0;
-  marker.action = visualization_msgs::msg::Marker::DELETE;
-  marker_publisher_->publish(marker);
-  Q_EMIT changed();
+  if (closing_ || !route_.reset()) return;
+  ++goal_revision_; ++cancel_revision_; goal_.reset();
+  forget(results_,recovery_request_); recovery_exhausted_=false;
+  publishRoute(true);
 }
-void NavigationClient::routeChanged() {
+void NavigationClient::publishRoute(bool erase) {
   visualization_msgs::msg::Marker marker;
-  marker.header.frame_id = deployment_.map_frame.toStdString();
-  marker.header.stamp = node_->now();
-  marker.ns = "route_marker";
-  marker.id = 0;
-  marker.type = visualization_msgs::msg::Marker::LINE_STRIP;
-  marker.action = visualization_msgs::msg::Marker::ADD;
-  marker.pose.orientation.w = 1;
-  marker.scale.x = 0.03;
-  marker.color.r = 1;
-  marker.color.a = 1;
-  marker.points = model_.drawing;
-  for (auto &point : marker.points)
-    point.z += 0.02;
-  marker_publisher_->publish(marker);
-  Q_EMIT changed();
+  marker.header.frame_id=settings_.map_frame.toStdString(); marker.header.stamp=node_->now();
+  marker.ns="route_marker"; marker.id=0;
+  marker.action=erase?visualization_msgs::msg::Marker::DELETE:visualization_msgs::msg::Marker::ADD;
+  marker.type=visualization_msgs::msg::Marker::LINE_STRIP; marker.pose.orientation.w=1;
+  marker.scale.x=0.03; marker.color.r=marker.color.a=1;
+  marker.points=route_.drawing(); for (auto &point:marker.points) point.z+=0.02;
+  markers_->publish(marker); Q_EMIT changed();
 }
-} // namespace rosetch_rviz
+void NavigationClient::cleanupRemoteSession() noexcept {
+  try {
+    if (!remote_.stopSession()) RCLCPP_ERROR(node_->get_logger(),"Could not confirm remote cleanup for RosEtch session %s",
+      remote_.sessionId().toUtf8().constData());
+  } catch (const std::exception &error) {
+    RCLCPP_ERROR(node_->get_logger(),"Remote cleanup raised an exception: %s",error.what());
+  } catch (...) {
+    RCLCPP_ERROR(node_->get_logger(),"Remote cleanup raised an unknown exception");
+  }
+}
+void NavigationClient::shutdown() {
+  if (shutdown_started_) return;
+  shutdown_started_=true;
+  closing_=true; pulse_.stop();
+  if (route_.unresolved() && goal_) {
+    try {actions_->async_cancel_goal(goal_);} catch (const std::exception &) {}
+  }
+  cleanupRemoteSession();
+  executor_.cancel(); if (spin_thread_.joinable()) spin_thread_.join(); executor_.remove_node(node_);
+}
+}

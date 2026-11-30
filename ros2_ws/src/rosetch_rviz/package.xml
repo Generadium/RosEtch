@@ -1,35 +1,19 @@
 <?xml version="1.0"?>
 <package format="3">
   <name>rosetch_rviz</name>
-  <version>0.1.0</version>
-  <description>Workstation RViz route drawing and Nav2 client for MentorPi M1.</description>
-  <maintainer email="maintainers@example.com">RosEtch maintainers</maintainer>
+  <version>0.2.0</version>
+  <description>Draw routes in RViz and operate MentorPi's installed Nav2 stack from a workstation.</description>
+  <maintainer email="maintainers@example.com">RosEtch</maintainer>
   <license>Apache-2.0</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
-  <depend>rviz_common</depend>
-  <depend>rviz_rendering</depend>
-  <depend>rviz_default_plugins</depend>
-  <depend>pluginlib</depend>
-  <depend>rclcpp</depend>
-  <depend>rclcpp_action</depend>
-  <depend>nav2_msgs</depend>
-  <depend>nav_msgs</depend>
-  <depend>geometry_msgs</depend>
-  <depend>visualization_msgs</depend>
-  <depend>action_msgs</depend>
-  <depend>rcl_interfaces</depend>
-  <depend>lifecycle_msgs</depend>
-  <depend>std_srvs</depend>
-  <depend>tf2</depend>
-  <depend>tf2_ros</depend>
-  <depend>qtbase5-dev</depend>
-  <depend>libssh-dev</depend>
+  <depend>geometry_msgs</depend><depend>nav_msgs</depend><depend>visualization_msgs</depend>
+  <depend>nav2_msgs</depend><depend>action_msgs</depend><depend>rcl_interfaces</depend>
+  <depend>lifecycle_msgs</depend><depend>std_srvs</depend><depend>rclcpp</depend>
+  <depend>rclcpp_action</depend><depend>tf2</depend><depend>tf2_ros</depend>
+  <depend>pluginlib</depend><depend>rviz_common</depend><depend>rviz_rendering</depend>
+  <depend>rviz_default_plugins</depend><depend>qtbase5-dev</depend><depend>libssh-dev</depend>
   <build_depend>pkg-config</build_depend>
-  <exec_depend>rviz2</exec_depend>
-  <exec_depend>openssh-client</exec_depend>
-  <test_depend>ament_cmake_gtest</test_depend>
-  <test_depend>python3-yaml</test_depend>
-  <export>
-    <build_type>ament_cmake</build_type>
-  </export>
+  <exec_depend>rviz2</exec_depend><exec_depend>openssh-client</exec_depend>
+  <test_depend>ament_cmake_gtest</test_depend><test_depend>python3-yaml</test_depend>
+  <export><build_type>ament_cmake</build_type></export>
 </package>

@@ -4,108 +4,73 @@
 #include <OgrePlane.h>
 #include <OgreRay.h>
 #include <OgreViewport.h>
-#include <cmath>
-#include <pluginlib/class_list_macros.hpp>
 #include <rviz_common/display_context.hpp>
 #include <rviz_common/frame_manager_iface.hpp>
 #include <rviz_common/render_panel.hpp>
 #include <rviz_common/viewport_mouse_event.hpp>
 #include <rviz_rendering/render_window.hpp>
+#include <pluginlib/class_list_macros.hpp>
+#include <cmath>
 
 namespace rosetch_rviz {
-DrawingTool::DrawingTool() { shortcut_key_ = 'd'; }
+DrawingTool::DrawingTool() {shortcut_key_='d';}
+DrawingTool::~DrawingTool() {deactivate();}
 void DrawingTool::onInitialize() {
-  setName("Draw Route");
-  setDescription("Drag a single continuous route on the selected saved map.");
-  try {
-    runtime_ = NavigationClient::acquire();
-  } catch (const std::exception &e) {
-    setStatus(QString::fromUtf8(e.what()));
-  }
+  setName("Draw Route"); setDescription("Draw one continuous route in known map space");
+  try {runtime_=NavigationClient::acquire();}
+  catch (const std::exception &error) {setStatus(QString::fromUtf8(error.what()));}
 }
 void DrawingTool::activate() {
   setCursor(QCursor(Qt::CrossCursor));
-  if (runtime_)
-    setStatus(runtime_->status());
+  if (runtime_) setStatus(runtime_->status());
 }
-void DrawingTool::interruptDrawing() {
-  if (!dragging_ || !runtime_)
-    return;
-  dragging_ = false;
-  runtime_->model().projection_failed = true;
-  if (runtime_->map())
-    runtime_->model().finishDrawing(*runtime_->map());
-  runtime_->routeChanged();
+void DrawingTool::deactivate() {
+  if (runtime_ && runtime_->route().state()==RouteState::Drawing) runtime_->interruptStroke();
 }
-void DrawingTool::deactivate() { interruptDrawing(); }
 int DrawingTool::processMouseEvent(rviz_common::ViewportMouseEvent &event) {
-  if (!runtime_ || !runtime_->map())
-    return 0;
-  auto &model = runtime_->model();
-  if (event.leftDown() && !model.canDraw()) {
-    setStatus(runtime_->status());
-    return 0;
-  }
-  if (!event.leftDown() && !dragging_)
-    return 0;
-  // Lost button release (pointer left the viewport): reject the incomplete
-  // stroke.
-  if (dragging_ && !event.left() && !event.leftUp()) {
-    interruptDrawing();
-    return Render;
-  }
-  if (dragging_ && !model.ready) {
-    interruptDrawing();
-    return Render;
-  }
-  geometry_msgs::msg::Point point;
-  bool projected = false;
-  auto *window = event.panel->getRenderWindow();
-  auto *viewport =
-      rviz_rendering::RenderWindowOgreAdapter::getOgreViewport(window);
-  Ogre::Vector3 translation;
-  Ogre::Quaternion rotation;
-  if (viewport && viewport->getActualWidth() > 0 &&
-      viewport->getActualHeight() > 0 && event.x >= 0 && event.y >= 0 &&
-      event.x < static_cast<int>(viewport->getActualWidth()) &&
-      event.y < static_cast<int>(viewport->getActualHeight()) &&
-      context_->getFrameManager()->getTransform(
-          runtime_->deployment().map_frame.toStdString(), translation,
-          rotation)) {
-    const auto ray = viewport->getCamera()->getCameraToViewportRay(
-        static_cast<float>(event.x) / viewport->getActualWidth(),
-        static_cast<float>(event.y) / viewport->getActualHeight());
-    const double z = runtime_->map()->info.origin.position.z;
-    Ogre::Plane plane(
-        rotation * Ogre::Vector3::UNIT_Z,
-        translation + rotation * Ogre::Vector3(0, 0, static_cast<float>(z)));
-    const auto intersection = ray.intersects(plane);
-    if (intersection.first && intersection.second >= 0) {
-      const auto local = rotation.Inverse() *
-                         (ray.getPoint(intersection.second) - translation);
-      point.x = local.x;
-      point.y = local.y;
-      point.z = z;
-      projected = std::isfinite(point.x) && std::isfinite(point.y);
-    }
-  }
-  if (event.leftDown()) {
-    if (!projected) {
-      setStatus("Cannot project onto the map plane.");
-      return 0;
-    }
-    dragging_ = model.beginDrawing(point);
-  } else if (projected) {
-    model.appendPoint(point, event.leftUp());
-  } else {
-    model.projection_failed = true;
-  }
-  if (event.leftUp() && dragging_) {
-    dragging_ = false;
-    model.finishDrawing(*runtime_->map());
-  }
-  runtime_->routeChanged();
-  return Render;
+  if (!runtime_) return 0;
+  const bool drawing=runtime_->route().state()==RouteState::Drawing;
+  if (!event.leftDown() && !drawing) return 0;
+  if (event.leftDown() && drawing) return input(Pointer::Press,std::nullopt,true);
+  if (drawing && !event.left() && !event.leftUp()) return input(Pointer::Leave,std::nullopt,false);
+  const auto kind=event.leftDown()?Pointer::Press:event.leftUp()?Pointer::Release:Pointer::Move;
+  return input(kind,project(event),event.left());
 }
-} // namespace rosetch_rviz
-PLUGINLIB_EXPORT_CLASS(rosetch_rviz::DrawingTool, rviz_common::Tool)
+int DrawingTool::input(Pointer kind,const std::optional<Point> &point,bool held) {
+  if (!runtime_) return 0;
+  const bool drawing=runtime_->route().state()==RouteState::Drawing;
+  if (kind==Pointer::Press) {
+    if (drawing) runtime_->interruptStroke();
+    else if (point) runtime_->beginStroke(*point);
+    else setStatus("Pointer cannot be projected onto the selected map plane");
+  } else if (drawing) {
+    if (kind==Pointer::Leave || (!held && kind!=Pointer::Release) || !point) runtime_->interruptStroke();
+    else {
+      runtime_->sampleStroke(*point,kind==Pointer::Release);
+      if (kind==Pointer::Release) runtime_->finishStroke();
+    }
+  }
+  setStatus(runtime_->status()); return Render;
+}
+std::optional<Point> DrawingTool::project(const rviz_common::ViewportMouseEvent &event) const {
+  if (!context_ || !runtime_ || !runtime_->grid() || !event.panel) return std::nullopt;
+  auto *window=event.panel->getRenderWindow();
+  if (!window) return std::nullopt;
+  auto *viewport=rviz_rendering::RenderWindowOgreAdapter::getOgreViewport(window);
+  if (!viewport || !viewport->getActualWidth() || !viewport->getActualHeight() ||
+      event.x<0 || event.y<0 || event.x>=int(viewport->getActualWidth()) || event.y>=int(viewport->getActualHeight())) return std::nullopt;
+  Ogre::Vector3 offset; Ogre::Quaternion rotation;
+  if (!context_->getFrameManager()->getTransform(runtime_->settings().map_frame.toStdString(),offset,rotation)) return std::nullopt;
+  const double z=runtime_->grid()->info.origin.position.z;
+  const auto ray=viewport->getCamera()->getCameraToViewportRay(
+    float(event.x)/viewport->getActualWidth(),float(event.y)/viewport->getActualHeight());
+  const Ogre::Plane plane(rotation*Ogre::Vector3::UNIT_Z,offset+rotation*Ogre::Vector3(0,0,float(z)));
+  const auto hit=ray.intersects(plane);
+  if (!hit.first || hit.second<0) return std::nullopt;
+  const auto projected=rotation.Inverse()*(ray.getPoint(hit.second)-offset);
+  Point result; result.x=projected.x; result.y=projected.y; result.z=z;
+  if (!std::isfinite(result.x) || !std::isfinite(result.y) || !std::isfinite(result.z)) return std::nullopt;
+  return result;
+}
+}
+PLUGINLIB_EXPORT_CLASS(rosetch_rviz::DrawingTool,rviz_common::Tool)

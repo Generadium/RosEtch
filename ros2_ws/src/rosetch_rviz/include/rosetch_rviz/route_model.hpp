@@ -1,62 +1,46 @@
 #pragma once
-
 #include "rosetch_rviz/route_processor.hpp"
+#include <array>
 #include <chrono>
 
 namespace rosetch_rviz {
+using SteadyClock=std::chrono::steady_clock;
+using Instant=SteadyClock::time_point;
+enum class RouteState { Empty, Drawing, Invalid, Finalized, Pending, Active,
+  Canceling, CancelRejected, Unknown, Canceled, Succeeded, Rejected, Aborted };
 
-// Owned by the shared runtime. All access is serialized on the Qt GUI thread.
+// The runtime serializes all model access on the Qt thread. Terminal states
+// retain both the drawing and the submitted snapshot until an eligible Reset.
 class RouteModel {
 public:
-  using Clock = std::chrono::steady_clock;
-  enum class State {
-    Empty,
-    Drawing,
-    Invalid,
-    Finalized,
-    Submitting,
-    Active,
-    Canceling,
-    Canceled,
-    Succeeded,
-    Rejected,
-    Aborted,
-    CancelRejected,
-    Unknown
-  };
-  State state{State::Empty};
-  bool ready{false};
-  bool server_available{false};
-  bool has_handle{false};
-  bool cancel_requested{false};
-  bool projection_failed{false};
-  std::string selected_map;
-  std::string message;
-  std::vector<geometry_msgs::msg::Point> drawing;
-  std::vector<geometry_msgs::msg::PoseStamped> waypoints;
-  std::vector<geometry_msgs::msg::PoseStamped> submitted;
-  std::string goal_id;
-
+  RouteState state() const { return state_; }
+  const std::vector<Point> &drawing() const { return drawing_; }
+  const Poses &waypoints() const { return poses_; }
+  const Poses &submitted() const { return submitted_; }
+  const std::string &message() const { return message_; }
+  const std::string &goalId() const { return goal_id_; }
   bool unresolved() const;
-  bool canDraw() const;
-  bool canStart() const;
-  bool canStop() const;
   bool canReset() const;
-  bool beginDrawing(const geometry_msgs::msg::Point &point);
-  void appendPoint(const geometry_msgs::msg::Point &point, bool final = false);
-  void finishDrawing(const nav_msgs::msg::OccupancyGrid &map);
-  bool submit(Clock::time_point now = Clock::now());
-  // True means the caller should send a cancel request using the retained
-  // handle.
-  bool stop(Clock::time_point now = Clock::now());
-  bool accepted(bool accepted, Clock::time_point now = Clock::now());
-  void cancelResponse(bool accepted);
-  void terminal(State outcome);
-  void connectionLost();
-  void tick(Clock::time_point now = Clock::now());
+  bool begin(const Point &point, bool navigation_ready);
+  void sample(const Point &point, bool release=false);
+  void interrupt();
+  void finish(const nav_msgs::msg::OccupancyGrid &grid);
+  bool prepare(const nav_msgs::msg::OccupancyGrid &grid, bool navigation_ready, Instant now);
+  bool requestStop(bool server_available, Instant now);
+  bool accept(std::string id, Instant now);
+  void cancelReply(bool accepted);
+  void resolve(RouteState terminal);
+  void loseCommunication();
+  void expire(Instant now);
+  void reportUnknownGoal();
+  void feedback(size_t remaining);
   bool reset();
-
 private:
-  Clock::time_point deadline_{};
+  RouteState state_{RouteState::Empty};
+  std::vector<Point> drawing_;
+  Poses poses_,submitted_;
+  std::string goal_id_,message_;
+  bool broken_{false},stop_requested_{false};
+  Instant expires_{};
 };
-} // namespace rosetch_rviz
+}

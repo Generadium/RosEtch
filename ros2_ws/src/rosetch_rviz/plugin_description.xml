@@ -1,8 +1,8 @@
 <library path="rosetch_rviz_plugins">
-  <class name="rosetch_rviz/DrawingTool" type="rosetch_rviz::DrawingTool" base_class_type="rviz_common::Tool">
-    <description>Draw a single continuous route on the selected occupancy grid.</description>
-  </class>
   <class name="rosetch_rviz/ControlPanel" type="rosetch_rviz::ControlPanel" base_class_type="rviz_common::Panel">
-    <description>Select a MentorPi saved map and control Nav2 route execution.</description>
+    <description>Connect to MentorPi, select a saved map, and control route execution.</description>
+  </class>
+  <class name="rosetch_rviz/DrawingTool" type="rosetch_rviz::DrawingTool" base_class_type="rviz_common::Tool">
+    <description>Draw one continuous map-frame route.</description>
   </class>
 </library>

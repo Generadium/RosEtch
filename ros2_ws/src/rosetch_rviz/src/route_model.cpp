@@ -3,143 +3,104 @@
 
 namespace rosetch_rviz {
 bool RouteModel::unresolved() const {
-  return state == State::Submitting || state == State::Active ||
-         state == State::Canceling || state == State::CancelRejected ||
-         state == State::Unknown;
-}
-bool RouteModel::canDraw() const { return ready && state == State::Empty; }
-bool RouteModel::canStart() const {
-  return ready && state == State::Finalized && waypoints.size() >= 2;
-}
-bool RouteModel::canStop() const {
-  return state == State::Submitting || state == State::Active ||
-         state == State::CancelRejected ||
-         (state == State::Unknown && server_available && has_handle);
+  switch (state_) {
+    case RouteState::Pending: case RouteState::Active: case RouteState::Canceling:
+    case RouteState::CancelRejected: case RouteState::Unknown: return true;
+    default: return false;
+  }
 }
 bool RouteModel::canReset() const {
-  return !unresolved() && state != State::Empty && state != State::Drawing;
+  return !unresolved() && state_!=RouteState::Empty && state_!=RouteState::Drawing;
 }
-bool RouteModel::beginDrawing(const geometry_msgs::msg::Point &point) {
-  if (!canDraw())
-    return false;
-  drawing = {point};
-  projection_failed = false;
-  state = State::Drawing;
-  message = "Drawing route…";
+bool RouteModel::begin(const Point &point, bool ready) {
+  if (!ready || state_!=RouteState::Empty) return false;
+  drawing_.assign(1,point); broken_=false;
+  state_=RouteState::Drawing; message_="Drawing route";
   return true;
 }
-void RouteModel::appendPoint(const geometry_msgs::msg::Point &point,
-                             bool final) {
-  if (state != State::Drawing)
-    return;
-  if (drawing.empty() || final ||
-      std::hypot(point.x - drawing.back().x, point.y - drawing.back().y) >=
-          RouteProcessor::sample_distance)
-    drawing.push_back(point);
+void RouteModel::sample(const Point &point, bool release) {
+  if (state_!=RouteState::Drawing) return;
+  if (release || drawing_.empty() ||
+      std::hypot(point.x-drawing_.back().x,point.y-drawing_.back().y)>=RouteProcessor::sample_step)
+    drawing_.push_back(point);
 }
-void RouteModel::finishDrawing(const nav_msgs::msg::OccupancyGrid &map) {
-  if (state != State::Drawing)
-    return;
-  auto result = RouteProcessor::process(drawing, map, projection_failed);
-  waypoints = std::move(result.poses);
-  state = result.error.empty() ? State::Finalized : State::Invalid;
-  message = result.error.empty() ? "Route ready. Press Start." : result.error;
+void RouteModel::interrupt() {
+  if (state_!=RouteState::Drawing) return;
+  broken_=true; poses_.clear(); state_=RouteState::Invalid;
+  message_="Drawing interrupted or pointer projection failed. Reset to redraw.";
 }
-bool RouteModel::submit(Clock::time_point now) {
-  if (!canStart())
-    return false;
-  submitted = waypoints;
-  state = State::Submitting;
-  has_handle = cancel_requested = false;
-  deadline_ = now + std::chrono::seconds(10);
-  message = "Goal submission pending…";
+void RouteModel::finish(const nav_msgs::msg::OccupancyGrid &grid) {
+  if (state_!=RouteState::Drawing && state_!=RouteState::Finalized) return;
+  auto processed=RouteProcessor::generate(drawing_,grid,broken_);
+  poses_=std::move(processed.poses);
+  state_=processed?RouteState::Finalized:RouteState::Invalid;
+  message_=processed?"Route finalized. Press Start.":processed.error;
+}
+bool RouteModel::prepare(const nav_msgs::msg::OccupancyGrid &grid, bool ready, Instant now) {
+  if (!ready || state_!=RouteState::Finalized) return false;
+  finish(grid);
+  if (state_!=RouteState::Finalized || poses_.size()<2) return false;
+  submitted_=poses_; goal_id_.clear(); stop_requested_=false;
+  state_=RouteState::Pending; expires_=now+std::chrono::seconds(10);
+  message_="Submitting route; waiting for goal acceptance";
   return true;
 }
-bool RouteModel::stop(Clock::time_point now) {
-  if (!canStop())
-    return false;
-  cancel_requested = true;
-  if (!has_handle) {
-    message = "Stop requested; waiting for goal acceptance…";
-    return false;
+bool RouteModel::requestStop(bool server, Instant now) {
+  if (state_==RouteState::Pending) {
+    stop_requested_=true; message_="Stop requested; waiting for goal acceptance"; return false;
   }
-  state = State::Canceling;
-  deadline_ = now + std::chrono::seconds(10);
-  message = "Cancellation in progress…";
+  if (state_!=RouteState::Active && state_!=RouteState::CancelRejected &&
+      !(state_==RouteState::Unknown && server && !goal_id_.empty())) return false;
+  if (goal_id_.empty()) return false;
+  stop_requested_=true; state_=RouteState::Canceling;
+  expires_=now+std::chrono::seconds(10); message_="Cancellation requested; waiting for a terminal result";
   return true;
 }
-bool RouteModel::accepted(bool accept, Clock::time_point now) {
-  if (!unresolved())
-    return false;
-  if (!accept) {
-    terminal(State::Rejected);
-    return false;
-  }
-  has_handle = true;
-  if (state == State::Submitting && now >= deadline_)
-    cancel_requested = true;
-  state = State::Active;
-  message = "Navigating…";
-  return cancel_requested && stop(now);
+bool RouteModel::accept(std::string id, Instant now) {
+  if (!unresolved()) return false;
+  if (id.empty()) { resolve(RouteState::Rejected); return false; }
+  if (state_==RouteState::Pending && now>=expires_) stop_requested_=true;
+  goal_id_=std::move(id); state_=RouteState::Active; message_="Navigating";
+  return stop_requested_ && requestStop(true,now);
 }
-void RouteModel::cancelResponse(bool accept) {
-  if (!unresolved())
-    return;
-  if (!accept) {
-    state = State::CancelRejected;
-    message = "Cancellation rejected. Stop may be retried.";
-  }
-  // Acknowledgement is NOT a terminal CANCELED result.
+void RouteModel::cancelReply(bool accepted) {
+  if (!unresolved() || accepted) return;
+  state_=RouteState::CancelRejected; message_="Cancellation rejected. Press Stop to retry.";
 }
-void RouteModel::terminal(State outcome) {
-  if (!unresolved())
-    return;
-  state = outcome;
+void RouteModel::resolve(RouteState outcome) {
+  if (!unresolved()) return;
   switch (outcome) {
-  case State::Succeeded:
-    message = "Route completed! Reset to start again.";
-    break;
-  case State::Canceled:
-    message = "Route stopped. Reset to draw again.";
-    break;
-  case State::Rejected:
-    message = "Goal rejected. Reset to draw again.";
-    break;
-  case State::Aborted:
-    message = "Navigation aborted. Reset to draw again.";
-    break;
-  default:
-    state = State::Unknown;
-    message = "Execution unknown";
-    break;
+    case RouteState::Canceled: message_="Route canceled. Reset to draw another route."; break;
+    case RouteState::Succeeded: message_="Route completed! Reset to start again"; break;
+    case RouteState::Rejected: message_="Goal rejected. Reset to redraw."; break;
+    case RouteState::Aborted: message_="Navigation aborted. Reset to redraw."; break;
+    default: loseCommunication(); return;
+  }
+  state_=outcome;
+}
+void RouteModel::loseCommunication() {
+  if (!unresolved()) return;
+  if (state_==RouteState::Pending) stop_requested_=true;
+  state_=RouteState::Unknown;
+  message_="Execution unknown. Start and Reset are unavailable until execution is resolved.";
+}
+void RouteModel::expire(Instant now) {
+  if ((state_==RouteState::Pending || state_==RouteState::Canceling) && now>=expires_) {
+    stop_requested_=true; loseCommunication();
   }
 }
-void RouteModel::connectionLost() {
-  if (!unresolved())
-    return;
-  if (state == State::Submitting)
-    cancel_requested = true;
-  state = State::Unknown;
-  message = "Execution unknown. Reconnecting to the retained goal…";
+void RouteModel::reportUnknownGoal() {
+  if (!unresolved()) return;
+  state_=RouteState::Unknown;
+  message_="Execution unknown: the server no longer knows this goal. Terminate and reload RosEtch and robot navigation.";
 }
-void RouteModel::tick(Clock::time_point now) {
-  if ((state == State::Submitting || state == State::Canceling) &&
-      now >= deadline_) {
-    cancel_requested = true;
-    state = State::Unknown;
-    message = "Execution unknown. Start and Reset remain disabled.";
-  }
+void RouteModel::feedback(size_t remaining) {
+  if (state_==RouteState::Active) message_="Navigating: "+std::to_string(remaining)+" waypoints remaining";
 }
 bool RouteModel::reset() {
-  if (!canReset())
-    return false;
-  drawing.clear();
-  waypoints.clear();
-  submitted.clear();
-  goal_id.clear();
-  has_handle = cancel_requested = projection_failed = false;
-  state = State::Empty;
-  message.clear();
+  if (!canReset()) return false;
+  state_=RouteState::Empty; drawing_.clear(); poses_.clear(); submitted_.clear();
+  goal_id_.clear(); message_.clear(); broken_=stop_requested_=false;
   return true;
 }
-} // namespace rosetch_rviz
+}

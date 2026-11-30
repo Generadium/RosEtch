@@ -1,250 +1,169 @@
 #include "rosetch_rviz/route_processor.hpp"
-
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <utility>
+#include <numeric>
 
 namespace rosetch_rviz {
 namespace {
-using Point = geometry_msgs::msg::Point;
-constexpr double eps = 1e-9;
-double distance(const Point &a, const Point &b) {
-  return std::hypot(a.x - b.x, a.y - b.y);
-}
-bool finite(const Point &p) {
+double xy(const Point &a, const Point &b) { return std::hypot(a.x-b.x, a.y-b.y); }
+bool finitePoint(const Point &p) {
   return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
 }
-
-// Work in grid coordinates, including the map origin's rotation and
-// translation.
-class Grid {
+struct CellPoint { double x, y; };
+class GridTrace {
+  const nav_msgs::msg::OccupancyGrid &grid_;
+  double cosine_, sine_;
 public:
-  explicit Grid(const nav_msgs::msg::OccupancyGrid &map) : map_(map) {
-    const auto &q = map.info.origin.orientation;
-    const double yaw = std::atan2(2 * q.w * q.z, 1 - 2 * q.z * q.z);
-    c_ = std::cos(yaw);
-    s_ = std::sin(yaw);
+  explicit GridTrace(const nav_msgs::msg::OccupancyGrid &grid) : grid_(grid) {
+    const auto &q = grid.info.origin.orientation;
+    const double angle = 2 * std::atan2(q.z, q.w);
+    cosine_ = std::cos(angle); sine_ = std::sin(angle);
   }
-  Point local(const Point &p) const {
-    Point v;
-    const double x = p.x - map_.info.origin.position.x;
-    const double y = p.y - map_.info.origin.position.y;
-    v.x = (c_ * x + s_ * y) / map_.info.resolution;
-    v.y = (-s_ * x + c_ * y) / map_.info.resolution;
-    return v;
+  CellPoint coordinates(const Point &p) const {
+    const auto &origin = grid_.info.origin.position;
+    const double dx=p.x-origin.x, dy=p.y-origin.y;
+    return {(cosine_*dx+sine_*dy)/grid_.info.resolution,
+            (-sine_*dx+cosine_*dy)/grid_.info.resolution};
   }
-  bool inside(const Point &p) const {
-    return finite(p) && p.x >= 0 && p.y >= 0 && p.x < map_.info.width &&
-           p.y < map_.info.height;
+  bool inside(CellPoint p) const {
+    return std::isfinite(p.x) && std::isfinite(p.y) && p.x>=0 && p.y>=0 &&
+      p.x<grid_.info.width && p.y<grid_.info.height;
   }
-  bool known(int x, int y) const {
-    if (x < 0 || y < 0 || x >= static_cast<int>(map_.info.width) ||
-        y >= static_cast<int>(map_.info.height))
-      return false;
-    const auto v = map_.data[static_cast<size_t>(y) * map_.info.width + x];
-    return v == 0 || v == 100;
+  int value(int x, int y) const {
+    if (x<0 || y<0 || x>=static_cast<int>(grid_.info.width) ||
+        y>=static_cast<int>(grid_.info.height)) return -1;
+    return grid_.data[static_cast<size_t>(y)*grid_.info.width+x];
   }
   bool free(const Point &p) const {
-    const auto v = local(p);
-    return inside(v) && map_.data[static_cast<size_t>(v.y) * map_.info.width +
-                                  static_cast<size_t>(v.x)] == 0;
+    auto c=coordinates(p);
+    return finitePoint(p) && inside(c) && value(static_cast<int>(c.x),static_cast<int>(c.y))==0;
+  }
+  bool charted(CellPoint p) const {
+    if (!inside(p)) return false;
+    // Include both sides of internal grid boundaries, using the rounded edge
+    // consistently even when floating-point rotation lands just below it.
+    const int x=static_cast<int>(p.x), y=static_cast<int>(p.y);
+    auto other=[](double v, int cell, unsigned size) {
+      const double edge=std::round(v);
+      if (edge<=0 || edge>=size || std::abs(v-edge)>1e-12) return cell;
+      return cell==static_cast<int>(edge) ? cell-1 : static_cast<int>(edge);
+    };
+    const int ox=other(p.x,x,grid_.info.width), oy=other(p.y,y,grid_.info.height);
+    return value(x,y)!=-1 && value(ox,y)!=-1 && value(x,oy)!=-1 && value(ox,oy)!=-1;
   }
   bool segment(const Point &a, const Point &b) const {
-    if (!finite(a) || !finite(b))
-      return false;
-    const auto p = local(a), q = local(b);
-    if (!inside(p) || !inside(q))
-      return false;
-    int x = static_cast<int>(std::floor(p.x)),
-        y = static_cast<int>(std::floor(p.y));
-    const int end_x = static_cast<int>(std::floor(q.x)),
-              end_y = static_cast<int>(std::floor(q.y));
-    const double dx = q.x - p.x, dy = q.y - p.y;
-    const int sx = (dx > 0) - (dx < 0), sy = (dy > 0) - (dy < 0);
-    const double inf = std::numeric_limits<double>::infinity();
-    const double step_x = sx ? 1 / std::abs(dx) : inf;
-    const double step_y = sy ? 1 / std::abs(dy) : inf;
-    double tx = sx > 0   ? (x + 1 - p.x) * step_x
-                : sx < 0 ? (p.x - x) * step_x
-                         : inf;
-    double ty = sy > 0   ? (y + 1 - p.y) * step_y
-                : sy < 0 ? (p.y - y) * step_y
-                         : inf;
-    // Supercover: include both cells along a grid line, and all cells at a
-    // corner.
-    const bool vertical_boundary = !sx && std::abs(p.x - std::round(p.x)) < eps;
-    const bool horizontal_boundary =
-        !sy && std::abs(p.y - std::round(p.y)) < eps;
-    auto visit = [&](int cx, int cy) {
-      if (!known(cx, cy))
-        return false;
-      if (vertical_boundary && cx > 0 && !known(cx - 1, cy))
-        return false;
-      if (horizontal_boundary && cy > 0 && !known(cx, cy - 1))
-        return false;
-      if (vertical_boundary && horizontal_boundary && cx > 0 && cy > 0 &&
-          !known(cx - 1, cy - 1))
-        return false;
-      return true;
-    };
-    // An endpoint exactly on an internal boundary touches its neighboring cells
-    // too.
-    auto endpoint = [&](const Point &v) {
-      int cx = static_cast<int>(std::floor(v.x)),
-          cy = static_cast<int>(std::floor(v.y));
-      bool bx = std::abs(v.x - std::round(v.x)) < eps && cx > 0;
-      bool by = std::abs(v.y - std::round(v.y)) < eps && cy > 0;
-      return known(cx, cy) && (!bx || known(cx - 1, cy)) &&
-             (!by || known(cx, cy - 1)) &&
-             (!bx || !by || known(cx - 1, cy - 1));
-    };
-    if (!endpoint(p) || !endpoint(q))
-      return false;
-    while (true) {
-      if (!visit(x, y))
-        return false;
-      if (x == end_x && y == end_y)
-        return true;
-      // Do not step beyond the endpoint's cell on either axis (boundary
-      // endpoints).
-      const double nx = x == end_x ? inf : tx;
-      const double ny = y == end_y ? inf : ty;
-      if (std::isfinite(nx) && std::isfinite(ny) && std::abs(nx - ny) < eps) {
-        if (!visit(x + sx, y) || !visit(x, y + sy))
-          return false;
-        x += sx;
-        y += sy;
-        tx += step_x;
-        ty += step_y;
-      } else if (nx < ny) {
-        x += sx;
-        tx += step_x;
-      } else {
-        y += sy;
-        ty += step_y;
+    if (!finitePoint(a) || !finitePoint(b)) return false;
+    const auto first=coordinates(a), last=coordinates(b);
+    if (!inside(first) || !inside(last)) return false;
+    // Parameterize all crossings of cell boundaries. Between consecutive
+    // crossings the segment occupies one cell (or lies on a shared edge).
+    std::vector<double> crossings{0,1};
+    auto boundaries=[&](double u, double v) {
+      if (u==v) return;
+      const int lo=static_cast<int>(std::floor(std::min(u,v)))+1;
+      const int hi=static_cast<int>(std::floor(std::max(u,v)));
+      for (int edge=lo; edge<=hi; ++edge) {
+        const double t=(edge-u)/(v-u);
+        if (t>0 && t<1) crossings.push_back(t);
       }
+    };
+    boundaries(first.x,last.x); boundaries(first.y,last.y);
+    std::sort(crossings.begin(),crossings.end());
+    auto at=[&](double t) {
+      if (t==0) return first;
+      if (t==1) return last;
+      return CellPoint{first.x+t*(last.x-first.x),first.y+t*(last.y-first.y)};
+    };
+    for (size_t i=0;i<crossings.size();++i) {
+      if (!charted(at(crossings[i]))) return false;
+      if (i && !charted(at((crossings[i-1]+crossings[i])/2))) return false;
     }
+    return true;
   }
-
-private:
-  const nav_msgs::msg::OccupancyGrid &map_;
-  double c_, s_;
 };
-
-double segmentDistance(const Point &p, const Point &a, const Point &b) {
-  double dx = b.x - a.x, dy = b.y - a.y;
-  double length2 = dx * dx + dy * dy;
-  if (length2 < eps * eps)
-    return distance(p, a);
-  double t =
-      std::clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / length2, 0.0, 1.0);
-  return std::hypot(p.x - a.x - t * dx, p.y - a.y - t * dy);
+double deviation(const Point &p, const Point &a, const Point &b) {
+  const double dx=b.x-a.x,dy=b.y-a.y;
+  const double length=std::hypot(dx,dy);
+  if (length==0) return xy(p,a);
+  const double t=std::clamp(((p.x-a.x)*(dx/length)+(p.y-a.y)*(dy/length))/length,0.,1.);
+  return std::hypot(p.x-(a.x+t*dx),p.y-(a.y+t*dy));
 }
-
-std::vector<Point> simplify(const std::vector<Point> &points) {
-  std::vector<bool> keep(points.size(), false);
-  keep.front() = keep.back() = true;
-  std::vector<std::pair<size_t, size_t>> pending{{0, points.size() - 1}};
-  while (!pending.empty()) {
-    auto [first, last] = pending.back();
-    pending.pop_back();
-    double farthest = RouteProcessor::simplify_tolerance;
-    size_t index = first;
-    for (size_t i = first + 1; i < last; ++i) {
-      double d = segmentDistance(points[i], points[first], points[last]);
-      if (d > farthest) {
-        farthest = d;
-        index = i;
-      }
+std::vector<Point> rdp(const std::vector<Point> &line) {
+  std::vector<bool> retained(line.size()); retained.front()=retained.back()=true;
+  std::vector<std::pair<size_t,size_t>> intervals{{0,line.size()-1}};
+  while (!intervals.empty()) {
+    const auto [left,right]=intervals.back(); intervals.pop_back();
+    double maximum=RouteProcessor::simplify_error;
+    size_t pivot=right;
+    for (size_t i=left+1;i<right;++i) {
+      const double d=deviation(line[i],line[left],line[right]);
+      if (d>maximum) { maximum=d; pivot=i; }
     }
-    if (index != first) {
-      keep[index] = true;
-      pending.emplace_back(first, index);
-      pending.emplace_back(index, last);
+    if (pivot!=right) {
+      retained[pivot]=true;
+      intervals.emplace_back(left,pivot); intervals.emplace_back(pivot,right);
     }
   }
   std::vector<Point> result;
-  for (size_t i = 0; i < points.size(); ++i)
-    if (keep[i])
-      result.push_back(points[i]);
+  for (size_t i=0;i<line.size();++i) if (retained[i]) result.push_back(line[i]);
   return result;
 }
-} // namespace
-
-bool RouteProcessor::validMap(const nav_msgs::msg::OccupancyGrid &map) {
-  const auto &i = map.info;
-  const auto &q = i.origin.orientation;
-  double norm = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
-  return !map.header.frame_id.empty() && i.width > 0 && i.height > 0 &&
-         i.width <= static_cast<unsigned>(std::numeric_limits<int>::max()) &&
-         i.height <= static_cast<unsigned>(std::numeric_limits<int>::max()) &&
-         map.data.size() == static_cast<uint64_t>(i.width) * i.height &&
-         std::isfinite(i.resolution) && i.resolution > 0 &&
-         finite(i.origin.position) && std::isfinite(norm) &&
-         std::abs(norm - 1) < 1e-5 && std::abs(q.x) < eps &&
-         std::abs(q.y) < eps;
 }
-
-ProcessedRoute RouteProcessor::process(const std::vector<Point> &drawing,
-                                       const nav_msgs::msg::OccupancyGrid &map,
-                                       bool projection_failed) {
-  auto fail = [](const char *error) { return ProcessedRoute{{}, error}; };
-  if (projection_failed)
-    return fail("Pointer projection failed. Reset and draw again.");
-  if (!validMap(map))
-    return fail("Invalid occupancy grid.");
-  if (drawing.size() < 2)
-    return fail("Draw at least two distinct points.");
-  Grid grid(map);
-  // Validate the ORIGINAL drawing before simplification can hide an invalid
-  // section.
-  for (size_t i = 1; i < drawing.size(); ++i)
-    if (!grid.segment(drawing[i - 1], drawing[i]))
-      return fail("Drawing crosses unknown or out-of-bounds cells.");
-  if (!grid.free(drawing.front()) || !grid.free(drawing.back()))
-    return fail("Route endpoints must be in free cells.");
-  auto reduced = simplify(drawing);
-  std::vector<Point> candidates{reduced.front()};
-  for (size_t i = 1; i < reduced.size(); ++i) {
-    double length = distance(reduced[i - 1], reduced[i]);
-    if (length < eps)
-      continue;
-    size_t count = static_cast<size_t>(std::ceil(length / waypoint_spacing));
-    for (size_t j = 1; j <= count; ++j) {
-      double t = static_cast<double>(j) / count;
-      Point p;
-      p.x = reduced[i - 1].x + t * (reduced[i].x - reduced[i - 1].x);
-      p.y = reduced[i - 1].y + t * (reduced[i].y - reduced[i - 1].y);
-      p.z = reduced[i - 1].z + t * (reduced[i].z - reduced[i - 1].z);
-      candidates.push_back(p);
+bool RouteProcessor::validGrid(const nav_msgs::msg::OccupancyGrid &grid) {
+  const auto &i=grid.info; const auto &q=i.origin.orientation;
+  const double norm=q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w;
+  return !grid.header.frame_id.empty() && i.width && i.height &&
+    i.width<static_cast<unsigned>(std::numeric_limits<int>::max()) &&
+    i.height<static_cast<unsigned>(std::numeric_limits<int>::max()) &&
+    grid.data.size()==static_cast<uint64_t>(i.width)*i.height &&
+    std::isfinite(i.resolution) && i.resolution>0 && finitePoint(i.origin.position) &&
+    std::isfinite(norm) && std::abs(norm-1)<=0.001 &&
+    std::abs(q.x)<1e-9 && std::abs(q.y)<1e-9 &&
+    std::all_of(grid.data.begin(),grid.data.end(),[](int v){return v==-1 || v==0 || v==100;});
+}
+RouteResult RouteProcessor::generate(const std::vector<Point> &stroke,
+    const nav_msgs::msg::OccupancyGrid &grid, bool interrupted) {
+  auto error=[](std::string message) { return RouteResult{{},std::move(message)}; };
+  if (interrupted) return error("Drawing interrupted or pointer projection failed. Reset to redraw.");
+  if (!validGrid(grid)) return error("The occupancy grid is invalid or is not trinary.");
+  if (stroke.size()<2) return error("Draw two distinct points before releasing.");
+  GridTrace trace(grid);
+  for (size_t i=1;i<stroke.size();++i)
+    if (!trace.segment(stroke[i-1],stroke[i])) return error("The drawing touches unknown or out-of-map cells.");
+  if (!trace.free(stroke.front()) || !trace.free(stroke.back()))
+    return error("Both drawing endpoints must be in free cells.");
+  const auto simplified=rdp(stroke);
+  std::vector<Point> samples{simplified.front()};
+  for (size_t i=1;i<simplified.size();++i) {
+    const auto &a=simplified[i-1], &b=simplified[i];
+    const double length=xy(a,b);
+    if (length<distinct_distance) continue;
+    const auto count=static_cast<size_t>(std::ceil(length/subdivision_length));
+    for (size_t j=1;j<=count;++j) {
+      const double t=static_cast<double>(j)/count;
+      Point point=b;
+      if (j!=count) { point.x=a.x+t*(b.x-a.x); point.y=a.y+t*(b.y-a.y); point.z=a.z+t*(b.z-a.z); }
+      samples.push_back(point);
     }
   }
-  std::vector<Point> waypoints;
-  for (size_t i = 0; i < candidates.size(); ++i) {
-    if (i != 0 && i + 1 != candidates.size() && !grid.free(candidates[i]))
-      continue;
-    if (waypoints.empty() || distance(waypoints.back(), candidates[i]) >= eps)
-      waypoints.push_back(candidates[i]);
+  std::vector<Point> points;
+  for (size_t i=0;i<samples.size();++i) {
+    if (i && i+1<samples.size() && !trace.free(samples[i])) continue;
+    if (points.empty() || xy(points.back(),samples[i])>=distinct_distance) points.push_back(samples[i]);
   }
-  if (waypoints.size() < 2)
-    return fail("Fewer than two distinct waypoints remain.");
-  for (size_t i = 1; i < waypoints.size(); ++i)
-    if (!grid.segment(waypoints[i - 1], waypoints[i]))
-      return fail("Processed route crosses unknown or out-of-bounds cells.");
-  ProcessedRoute result;
-  double yaw = 0;
-  for (size_t i = 0; i < waypoints.size(); ++i) {
-    if (i + 1 < waypoints.size())
-      yaw = std::atan2(waypoints[i + 1].y - waypoints[i].y,
-                       waypoints[i + 1].x - waypoints[i].x);
+  if (points.size()<2) return error("Processing left fewer than two distinct waypoints.");
+  for (size_t i=1;i<points.size();++i)
+    if (!trace.segment(points[i-1],points[i])) return error("Processed segments touch unknown or out-of-map cells.");
+  RouteResult result;
+  for (size_t i=0;i<points.size();++i) {
+    const size_t from=i+1<points.size()?i:i-1, to=from+1;
+    const double heading=std::atan2(points[to].y-points[from].y,points[to].x-points[from].x);
     geometry_msgs::msg::PoseStamped pose;
-    pose.header.frame_id = map.header.frame_id;
-    pose.pose.position = waypoints[i];
-    pose.pose.orientation.z = std::sin(yaw / 2);
-    pose.pose.orientation.w = std::cos(yaw / 2);
+    pose.header.frame_id=grid.header.frame_id; pose.pose.position=points[i];
+    pose.pose.orientation.z=std::sin(heading/2); pose.pose.orientation.w=std::cos(heading/2);
     result.poses.push_back(pose);
   }
   return result;
 }
-} // namespace rosetch_rviz
+}
