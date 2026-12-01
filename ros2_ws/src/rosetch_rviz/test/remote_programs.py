@@ -1,142 +1,101 @@
-"""Execute the new in-memory discovery and cleanup programs on local fixtures."""
-import contextlib
-import io
+"""Execute the actual embedded helpers against isolated temporary fixtures."""
 import json
 import os
-from pathlib import Path
-import select
+import pathlib
+import shlex
 import signal
 import subprocess
 import sys
 import tempfile
-import types
+import time
 import unittest
-from unittest import mock
-import uuid
 
-source = Path(sys.argv.pop(1)).read_text()
-discovery = source.split('R"DISCOVER(', 1)[1].split(')DISCOVER"', 1)[0]
-stop = source.split('R"STOP(', 1)[1].split(')STOP"', 1)[0]
+FIXTURE = sys.argv.pop(1)
 
 
-class Discovery(unittest.TestCase):
-    def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.maps = Path(directory.name, 'maps')
-        self.maps.mkdir()
-
-    def discover(self, compiled=False):
-        program = discovery.replace('/home/ubuntu/ros2_ws/src/slam/maps', str(self.maps))
-        packages = types.ModuleType('ament_index_python.packages')
-        packages.get_package_share_directory = lambda name: str(self.maps.parent)
-        modules = {'ament_index_python': types.ModuleType('ament_index_python'),
-                   'ament_index_python.packages': packages}
-        output = io.StringIO()
-        with mock.patch.dict(os.environ, need_compile=str(compiled)), mock.patch.dict(sys.modules, modules), contextlib.redirect_stdout(output):
-            exec(compile(program, '<discovery>', 'exec'), {})
-        return json.loads(output.getvalue().split('ROSETCH_MAPS=', 1)[1])
-
-    def save(self, name, image, mode='trinary', signature=b'P5'):
-        Path(self.maps, name + '.yaml').write_text(json.dumps({'mode': mode, 'image': image}))
-        Path(self.maps, image).write_bytes(signature)
-
-    def test_sorted_names_and_both_package_directory_modes(self):
-        self.save('z', 'different.PgM', signature=b'P2')
-        self.save('a', 'a.PGM')
-        for compiled in (True, False):
-            result = self.discover(compiled)
-            self.assertEqual([item['name'] for item in result], ['a', 'z'])
-            self.assertEqual(result[1]['yaml'], str(self.maps / 'z.yaml'))
-
-    def test_only_mapping_trinary_existing_pgm_with_signature_is_listed(self):
-        self.save('raw', 'raw.pgm', mode='raw')
-        self.save('png', 'png.png')
-        self.save('broken', 'broken.pgm', signature=b'P9')
-        (self.maps / 'list.yaml').write_text('[1, 2, 3]')
-        (self.maps / 'invalid.yaml').write_text('a: [')
-        self.save('absent', 'absent.pgm')
-        (self.maps / 'absent.pgm').unlink()
-        self.assertEqual(self.discover(), [])
-
-    def test_basenames_keep_unicode_and_shell_metacharacters(self):
-        self.save('部屋', 'room.pgm')
-        self.save('floor;$(literal)', 'floor.pgm')
-        self.assertEqual([item['name'] for item in self.discover()], ['floor;$(literal)', '部屋'])
+def program(mode):
+    return subprocess.check_output([FIXTURE, mode], text=True)
 
 
-class Cleanup(unittest.TestCase):
-    def spawn(self, session, ignore=False):
-        program = """
-import json, os, signal, subprocess, sys, time
-if sys.argv[1] == 'ignore':
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    print(json.dumps([os.getpid()]), flush=True)
-    time.sleep(120)
-else:
-    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'],
-                             start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    print(json.dumps([os.getpid(), child.pid]), flush=True)
-    try:
-        time.sleep(120)
-    finally:
-        child.terminate()
-        child.wait()
-"""
-        process = subprocess.Popen([sys.executable, '-c', program, 'ignore' if ignore else 'normal'],
-                                   env=dict(os.environ, ROSETCH_SESSION_ID=session), text=True,
-                                   start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        self.addCleanup(self.reap, process)
-        self.assertTrue(select.select([process.stdout], [], [], 3)[0])
-        pids = json.loads(process.stdout.readline())
-        for pid in pids:
-            self.addCleanup(self.kill_owned, pid, session)
-        return process, pids
+class RemotePrograms(unittest.TestCase):
+    def test_map_filter_and_sorted_names(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            (root / 'maps').mkdir()
+            maps = root / 'maps'
+            for name, image, mode in [('z last', 'tiny.PGM', 'trinary'),
+                                       ('a first', 'good.pgm', 'trinary'),
+                                       ('wrong mode', 'good.pgm', 'scale'),
+                                       ('bad signature', 'bad.pgm', 'trinary'),
+                                       ('missing', 'missing.pgm', 'trinary'),
+                                       ('extension', 'good.png', 'trinary')]:
+                (maps / (name + '.yaml')).write_text(json.dumps({'image': image, 'mode': mode}))
+            (maps / 'broken.yaml').write_text('[broken')
+            (maps / 'list.yaml').write_text('[]')
+            (maps / 'tiny.PGM').write_bytes(b'P5')  # Specification requires only the signature.
+            (maps / 'good.pgm').write_bytes(b'P2\n1 1\n255\n0\n')
+            (maps / 'bad.pgm').write_bytes(b'XX')
+            (maps / 'good.png').write_bytes(b'P5')
+            (root / 'ament_index_python').mkdir()
+            (root / 'ament_index_python/__init__.py').write_text('')
+            (root / 'ament_index_python/packages.py').write_text(
+                'def get_package_share_directory(name):\n    assert name == "slam"\n    return ' + repr(str(root)) + '\n')
+            env = dict(os.environ, need_compile='True', PYTHONPATH=str(root))
+            out = subprocess.check_output([sys.executable, '-c', program('discovery')], env=env, text=True)
+            entries = json.loads(out.removeprefix('ROSETCH_MAPS='))
+            self.assertEqual([e['name'] for e in entries], ['a first', 'z last'])
+            self.assertTrue(all(pathlib.Path(e['yaml']).is_absolute() for e in entries))
 
-    @staticmethod
-    def reap(process):
-        if process.poll() is None:
-            process.kill()
-        process.wait(timeout=3)
-        process.stdout.close()
+    def test_startup_preserves_single_map_argument_and_session(self):
+        words = shlex.split(program('startup'))
+        self.assertEqual(words[:5], ['docker', 'exec', '-u', 'ubuntu', '--detach'])
+        self.assertIn('ROSETCH_SESSION_ID=test-session', words)
+        shell = words[-1]
+        launch = shlex.split(shell.split('exec ros2 launch ', 1)[1])
+        self.assertEqual(launch[-1], "map:=/maps/lab 'west'; $(false).yaml")
+        self.assertIn('exec </dev/null > /tmp/rosetch_navigation.log 2>&1', shell)
+        self.assertLess(shell.index('setup.bash'), shell.index('.typerc'))
+        self.assertNotIn('use_teb:=', shell)
 
-    @staticmethod
-    def kill_owned(pid, session):
+    def test_cleanup_exact_ownership_and_confirmation(self):
+        session = 'rosetch-test-' + str(os.getpid())
+        children = []
         try:
-            entry = ('ROSETCH_SESSION_ID=' + session).encode()
-            if entry in Path('/proc', str(pid), 'environ').read_bytes().split(b'\0'):
-                os.kill(pid, signal.SIGKILL)
-        except (ProcessLookupError, FileNotFoundError):
-            pass
+            for tag in [session, session + '-other']:
+                children.append(subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+                                                  env=dict(os.environ, ROSETCH_SESSION_ID=tag),
+                                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            out = subprocess.check_output([sys.executable, '-c', program('cleanup'), session], text=True, timeout=12)
+            self.assertEqual(out, 'ROSETCH_STOPPED=' + session + '\n')
+            children[0].wait(timeout=2)
+            self.assertIsNone(children[1].poll())
+        finally:
+            for child in children:
+                if child.poll() is None:
+                    child.kill()
+                child.wait()
 
-    def run_stop(self, session):
-        return subprocess.run([sys.executable, '-c', stop, session], text=True,
-                              capture_output=True, timeout=13)
-
-    def test_exact_session_tree_only_and_idempotent(self):
-        session = str(uuid.uuid4())
-        owned, _ = self.spawn(session)
-        other, _ = self.spawn(session + '-other')
-        result = self.run_stop(session)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, 'ROSETCH_STOPPED=' + session + '\n')
-        owned.wait(timeout=3)
-        self.assertIsNone(other.poll())
-        self.assertEqual(self.run_stop(session).returncode, 0)
-
-    def test_signal_escalation_handles_unresponsive_owned_process(self):
-        session = str(uuid.uuid4())
-        owned, _ = self.spawn(session, ignore=True)
-        result = self.run_stop(session)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(owned.wait(timeout=3), -signal.SIGKILL)
-
-    def test_invalid_session_cannot_signal_processes(self):
-        other, _ = self.spawn(str(uuid.uuid4()))
-        for bad in ('', 'invalid', '----'):
-            self.assertNotEqual(self.run_stop(bad).returncode, 0)
-        self.assertIsNone(other.poll())
+    def test_cleanup_escalates_ignored_signals_within_deadline(self):
+        session = 'rosetch-stubborn-' + str(os.getpid())
+        child = subprocess.Popen(
+            [sys.executable, '-c',
+             'import signal,time; signal.signal(signal.SIGINT, signal.SIG_IGN); '
+             'signal.signal(signal.SIGTERM, signal.SIG_IGN); print("ready", flush=True); time.sleep(60)'],
+            env=dict(os.environ, ROSETCH_SESSION_ID=session), stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(child.stdout.readline().strip(), 'ready')
+            started = time.monotonic()
+            out = subprocess.check_output([sys.executable, '-c', program('cleanup'), session], text=True, timeout=12)
+            elapsed = time.monotonic() - started
+            self.assertEqual(out, 'ROSETCH_STOPPED=' + session + '\n')
+            self.assertGreaterEqual(elapsed, 8)
+            self.assertLess(elapsed, 12)
+            self.assertEqual(child.wait(timeout=2), -signal.SIGKILL)
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait()
+            child.stdout.close()
 
 
 if __name__ == '__main__':

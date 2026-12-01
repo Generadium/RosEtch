@@ -1,8 +1,8 @@
 <library path="rosetch_rviz_plugins">
   <class name="rosetch_rviz/ControlPanel" type="rosetch_rviz::ControlPanel" base_class_type="rviz_common::Panel">
-    <description>Connect to MentorPi, select a saved map, and control route execution.</description>
+    <description>RosEtch connection, saved map, and route controls.</description>
   </class>
   <class name="rosetch_rviz/DrawingTool" type="rosetch_rviz::DrawingTool" base_class_type="rviz_common::Tool">
-    <description>Draw one continuous map-frame route.</description>
+    <description>Draw one continuous route on the map plane.</description>
   </class>
 </library>

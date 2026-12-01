@@ -1,202 +1,69 @@
 # RosEtch
 
-RosEtch is a C++17 ROS 2 Humble package that adds a drawing Tool and a control
-Panel to RViz2. It sends one ordered `NavigateThroughPoses` goal to MentorPi's
-installed navigation stack. Planning, obstacle avoidance and motor control stay
-on the robot. The implementation is in `ros2_ws/src/rosetch_rviz`.
+RosEtch is a workstation C++17 RViz2 plugin package for drawing a route on a MentorPi M1 saved map and submitting it to the robot's existing Nav2 `NavigateThroughPoses` action. The robot continues to own localization, planning, obstacle avoidance, and motor control.
 
-This implementation was written anew from `etch-spec.md` and the preserved
-`robot-reference` launch/configuration files. The previous package, tests,
-build/install directories, deployment file and editor configuration were removed.
-No implementation source or tests were restored from Git history.
+## Build
 
-## Build and test
-
-Use Ubuntu 22.04 with ROS 2 Humble, Qt5, libssh, OpenSSH, CMake, pkg-config and
-colcon. After installing ROS, resolve the workstation package dependencies:
+Use Ubuntu 22.04 with ROS 2 Humble. Install the workstation dependencies:
 
 ```bash
+sudo apt install build-essential cmake pkg-config libssh-dev openssh-client qtbase5-dev \
+  python3-colcon-common-extensions ros-humble-rviz2 ros-humble-nav2-msgs \
+  ros-humble-tf2-ros ros-humble-lifecycle-msgs ros-humble-ament-cmake-gtest
 source /opt/ros/humble/setup.bash
-rosdep install --from-paths ros2_ws/src --ignore-src -r -y
 cd ros2_ws
-colcon build --packages-select rosetch_rviz --cmake-args -DBUILD_TESTING=ON
+colcon build --cmake-args -DCMAKE_BUILD_TYPE=Release
 source install/setup.bash
-colcon test --packages-select rosetch_rviz
-colcon test-result --verbose
+cd ..
 ```
 
-Tests run on an isolated ROS domain with Qt's offscreen platform. They use newly
-written local robot and SSH test doubles; no robot is contacted. The remote
-program tests execute the actual in-memory discovery and cleanup programs on
-temporary maps and local processes carrying unique test session tags.
+The package exports `rosetch_rviz/ControlPanel` and `rosetch_rviz/DrawingTool` from the `rosetch_rviz_plugins` library. Both share one runtime per RViz process.
 
-## Deployment
+## Configure and run
 
-Create a fresh workstation configuration from the example:
+From the repository root, copy `ros2_ws/src/rosetch_rviz/config/deployment.example.json` to `deployment.local.json`, and edit the endpoint and deployment settings. `ROSETCH_CONFIG` must name a readable, valid JSON file; invalid configuration disables connection. Unspecified settings use the example defaults. Passwords are entered only in the panel and are never saved.
 
-```bash
-cp ros2_ws/src/rosetch_rviz/config/deployment.example.json deployment.local.json
-# Edit deployment.local.json to match the existing robot deployment.
-export ROSETCH_CONFIG="$PWD/deployment.local.json"
-export ROS_DOMAIN_ID=0
-```
-
-The example contains the defaults required by the specification. An omitted
-`ssh_endpoint` leaves the panel host and username blank. An endpoint such as
-`ubuntu@mentorpi` supplies both form defaults; passwords are entered only in
-the panel. `ssh_identity_file` is accepted for compatibility but authentication
-uses the entered password. Unknown JSON keys and `stop_in_container` are ignored.
-
-Before connecting, verify the robot's host key from the workstation account that
-runs RViz:
-
-```bash
-ssh -p 22 ubuntu@mentorpi
-```
-
-Use the actual host, username and port. RosEtch rejects unknown and changed keys.
-It does not accept host keys automatically or install credentials on the robot.
-
-`container_control` is the host-side command prefix used to inspect/start the
-existing container, for example `["docker"]` or `["sudo", "-n", "docker"]`.
-`container_exec` is the corresponding execution prefix, usually
-`["docker", "exec"]`. The configured container must already exist. A stopped
-container is started and inspected again; no additional container is created.
-
-`setup_files` names existing files **inside the robot container**, sourced in
-order for both map discovery and navigation. The configured `need_compile`
-value is exported as `True` or `False` for the installed launch. Optional
-`remote_environment` values may provide the permitted existing robot/DDS
-environment settings. They are exported for these commands without persistent
-robot configuration changes.
-
-The workstation domain must match `ros_domain_id`. Workstation and robot DDS
-network/RMW settings must also match the existing deployment. SSH does not
-transport ROS topics or make DDS discovery work. Keep system clocks synchronized
-and use `use_sim_time=false`.
-
-All configured topic/service/action names must be absolute, including the
-robot's actual namespace. Match the RViz configuration's fixed frame, Map,
-Marker, AMCL and initial-pose topics when overriding the defaults. The lifecycle
-service array is ordered BT Navigator, AMCL, map server.
-
-## Run
+Export the uppercase `ROSETCH_CONFIG` variable in the same terminal that launches RViz. RosEtch reads the JSON file directly at plugin startup; do not source the JSON as a shell script. Sourcing the ROS workspace does not set this variable. An export in another terminal or after RViz has started does not update the running process: close RViz and launch it again after exporting the path. The commands below assume the repository root; if your JSON file is elsewhere, use its absolute path instead of `$PWD/deployment.local.json`.
 
 ```bash
 source /opt/ros/humble/setup.bash
 source ros2_ws/install/setup.bash
-rviz2 -d "$(ros2 pkg prefix rosetch_rviz)/share/rosetch_rviz/config/rosetch.rviz"
+export ROS_DOMAIN_ID=0
+export ROS_LOCALHOST_ONLY=0
+export ROSETCH_CONFIG="$PWD/deployment.local.json"
+
+rosetch_rviz_config="$(ros2 pkg prefix --share rosetch_rviz)/config/rosetch.rviz"
+test -r "$rosetch_rviz_config" && rviz2 -d "$rosetch_rviz_config"
 ```
 
-1. Enter the Pi host, username, port and password, then select **Connect to Pi**.
-   Connection, container inspection and saved-map discovery run on an SSH worker
-   thread. No connection occurs automatically when RViz opens.
-2. Choose a saved map. Selection is fixed for the session. If navigation or a map
-   server is already discovered, selection is refused until that stack is stopped.
-3. Wait for map and navigation verification. Submit the robot's actual position
-   and heading with **2D Pose Estimate**. A subsequent valid AMCL estimate within
-   ten seconds confirms receipt; this is not an independent convergence test.
-4. Select **Draw Route**, or press **D**, and drag with the left button. Release
-   finalizes the route. An interrupted stroke or failed projection requires Reset.
-5. **Start** revalidates the drawing against the latest grid and submits one
-   ordered goal. **Stop** requests cancellation and waits for a terminal result.
-6. After completion, rejection, abort or confirmed cancellation, **Reset** clears
-   the drawing, poses, goal identity and red marker while retaining the map/session.
+Source `ros2_ws/install/setup.bash` in each new terminal before launching. The launch command resolves the installed RViz configuration through ROS, so it works from any directory after sourcing. The window should contain the **RosEtch** panel, **Draw route** tool, and **Saved map**, **Drawn route**, and **Robot position** displays. The map area stays empty until a robot is connected and a map is selected. If only the standard Grid display appears, RViz has not loaded the RosEtch configuration: a nonexistent `-d` path can leave RViz open with its default layout. Check that `ros2 pkg prefix --share rosetch_rviz` points to the workspace you built and that the configuration file is readable.
 
-Start, Stop and Reset are disabled before map selection. All three remain enabled
-after selection; their handlers enforce the specification's state table. A button
-click that is ineligible performs no navigation/reset operation.
+Keep the workstation domain consistent with the configuration's `ros_domain_id`. Configure the workstation's RMW and DDS discovery environment before starting RViz; `remote_environment` applies only inside the robot container. Topic/service/action names in the JSON are absolute. If names or frames change, also edit the corresponding standard RViz displays, fixed/target frames, and 2D Pose Estimate tool in a copy of `rosetch.rviz`.
 
-The route samples XY motion at 0.05 m and always retains a valid release point.
-RDP simplification uses a strict 0.10 m tolerance and finite-segment distance.
-Each simplified segment gets `ceil(length / 0.50)` equal subdivisions. Occupied
-intermediate waypoints and consecutive duplicates are removed without resampling.
-Endpoints must be free. Both the original and processed segments must stay within
-charted map cells; occupied cells along connecting segments are permitted.
+The Pi must already have the `MentorPi` container, factory robot-support stack, ROS 2 Humble navigation packages, Python 3, and PyYAML. The configured SSH login must have Docker permission. `container_exec` selects the existing container account independently of the SSH login; the default explicitly uses `ubuntu`. The configured setup files must exist and are sourced in order without interactive shell initialization. The container account must be able to write `/tmp/rosetch_navigation.log`. Synchronize workstation and robot clocks and use `use_sim_time=false`.
 
-## Map verification and diagnostics
+## Use
 
-Discovery checks sorted `*.yaml` mappings with `mode: trinary`, an existing PGM
-image and a two-byte `P2`/`P5` signature. It intentionally does not validate the
-remaining PGM payload. With `need_compile=false`, maps come from
-`/home/ubuntu/ros2_ws/src/slam/maps`; otherwise the launch's `slam` package-share
-directory supplies `maps`.
+1. Enter the Pi host, username, port, and password, then select **Connect to Pi**. Unknown or changed host keys fail; verify them with OpenSSH first.
+2. Select a saved map. The selection remains locked for the session. RosEtch starts only the installed navigation launch, using the selected absolute YAML path and the robot's default TEB configuration. It refuses to start over an already available navigation action or map-parameter service.
+3. Wait for the map and navigation infrastructure, then use RViz's **2D Pose Estimate** tool. An AMCL confirmation and a current map-to-base transform are required. A map/startup failure after 60 seconds requires reloading RViz; time spent waiting for manual localization is excluded.
+4. Select **Draw route** (shortcut **d**). Hold the left mouse button, draw one continuous stroke, and release. The red line remains visible. Interrupted or invalid strokes require **Reset**.
+5. **Start** revalidates against the latest map and submits one ordered waypoint goal. **Stop** requests cancellation; wait for a terminal result before resetting. **Reset** clears a finalized/invalid or resolved route while keeping the map and navigation session.
 
-For a selected `lab` map, the existing top-level launch receives `map:=lab`.
-The verifier expects the corresponding **absolute robot-container YAML path**
-from discovery, not a workstation path and not just the basename. Returned paths
-are compared after lexical path cleaning; symlinks are not resolved on the
-workstation. The received grid must have valid trinary cells/metadata, the
-configured frame, and a map-load timestamp at or after selection.
+Start, Stop, and Reset become visibly enabled after map selection. Their handlers ignore ineligible operations. Execution with missing acceptance, missing cancellation completion, or lost communication remains unresolved; Reset and resubmission stay locked. An available server can resolve an unknown execution through the retained goal UUID. If the server no longer knows that goal, reboot the robot and restart RosEtch.
 
-The specification's 30-second steady-clock startup budget starts at selection.
-It includes SSH launch dispatch, the robot launch's ten-second delay, Nav2
-startup and ROS discovery. Startup succeeds only after the selected map and
-action server are verified. Expiration is latched until RViz is reloaded.
+Route processing validates the original polyline, simplifies at 0.10 m, subdivides each segment at at most 0.50 m, removes nonfree intermediate waypoints and duplicate points, and checks the resulting segments again. Occupied cells may be crossed by segments because the installed navigation stack plans around obstacles; unknown cells and map bounds may not be crossed. This does not guarantee that a route is physically traversable. Small details may also be skipped by the installed behavior tree's waypoint pruning radius.
 
-A pending YAML parameter request is retained until the startup deadline, so a
-reply slower than two seconds can still establish map identity. After successful
-startup, parameter monitoring sends one request at a time, two seconds after a
-reply, with a ten-second response limit. A missing service, timeout or incorrect
-reply blocks new drawing/submission. Two-second deadlines specified for lifecycle
-and no-motion requests are handled separately.
+## Shutdown and verification
 
-The panel distinguishes unavailable services, parameter type errors, path
-mismatches, invalid grids, wrong frames and stale map-load timestamps. Open
-**Map verification details** to see expected/returned YAML paths, the configured
-service, timestamps and readiness flags. Changes and startup failures are also
-recorded through the ROS logger. If the map renders but verification fails, use
-these values to identify the unmet condition. Verify the same node from the
-workstation's ROS environment, substituting its actual namespace:
+Close RViz normally or send SIGINT/SIGTERM. Qt exit, ROS pre-shutdown, and last-runtime destruction share synchronized cleanup. The transient Python cleanup helper signals only processes with the session's exact `ROSETCH_SESSION_ID`, using bounded INT/TERM/KILL phases. The console reports the session and whether remote termination was confirmed. No files, services, or persistent settings are installed on the robot. Loss of connectivity or forced termination can prevent cleanup confirmation.
 
 ```bash
-ros2 param get /map_server yaml_filename
-ros2 action info /navigate_through_poses
+cd ros2_ws
+colcon test --event-handlers console_direct+
+colcon test-result --verbose
 ```
 
-AMCL confirmation uses local steady-clock receipt order and a ten-second window.
-Its ROS timestamp may precede the manual estimate but must be within ten seconds
-of workstation time. Pose position/covariance must be finite and quaternion norm
-must satisfy the specification. TF translation/rotation must also be finite;
-its timestamp must be within ten seconds of workstation time. Lifecycle probes
-run every two seconds; three unanswered BT probes declare communication lost.
-Unavailable AMCL/map lifecycle services are treated as optional, including after
-an earlier inactive response.
+The plugin-loading tests use Qt's offscreen platform. To check actual RViz display subscriptions and QoS on a workstation with an authenticated graphical display, run `python3 src/rosetch_rviz/test/rviz_smoke.py` from `ros2_ws` with its install sourced. This smoke test does not connect to the Pi.
 
-## Execution uncertainty and shutdown
-
-Goal acceptance and cancellation completion have ten-second steady deadlines.
-Expiry keeps the submitted route and known goal identity in **Execution unknown**.
-Reset and new submissions remain ineligible. Stop before acceptance is remembered;
-late acceptance triggers cancellation. A cancel acknowledgement is not proof of
-stopping. Only a terminal result resolves execution.
-
-Once communication returns, an unknown execution with a retained handle uses one
-`get_result` long poll. It is not expired by the lifecycle probe timer. Another
-communication-loss event invalidates that pending request and allows recovery
-after the next reconnection. An unknown-goal response instructs the operator to
-terminate/reload RosEtch and robot navigation. Routes are never resubmitted
-automatically. Cancellation rejection alone does not start recovery.
-
-The navigation launch receives a unique `ROSETCH_SESSION_ID` before its setup
-shell starts. Docker exec is detached and launch output is redirected to
-`/tmp/rosetch_navigation.log`. On normal application exit or destruction of the
-last shared runtime, RosEtch attempts action cancellation and queues cleanup
-behind any current SSH operation. SIGINT/SIGTERM also trigger session cleanup
-before the ROS context shuts down, without waiting for Qt's quit event. Concurrent
-ROS and Qt shutdown requests share one cleanup operation. The console reports
-the session ID when cleanup starts and when its confirmation is received.
-Cleanup runs in memory in the existing
-container, checks exact process environment ownership, and escalates INT/TERM/KILL
-for up to 6/2/1 seconds. Success requires exit zero and a complete matching
-confirmation line. Cleanup is attempted once; failures log the session ID.
-Unrelated processes and the container remain running. Lost SSH connectivity or
-forced application termination can prevent cleanup.
-
-The tests do not establish live MentorPi operation or interactive RViz rendering.
-Deployment must verify actual namespaces, DDS reachability, clock synchronization,
-saved-map paths, startup duration, TF/AMCL behavior, controller operation and the
-installed behavior tree's waypoint-pruning radius. The reference parameters use
-Nav2's default through-poses behavior tree; its installed XML must be inspected
-on the robot to determine that radius. The installed default TEB controller is
-used without parameter changes.
+Tests cover configuration validation, geometry and grid traversal, route/model transitions, embedded remote helpers, and ROS runtime behavior with a fake navigation stack. Live deployment acceptance must separately verify factory bringup before/during/after the session, distinct selected map paths in separate sessions, visible maps/routes and robot position, measured heading and laser/map alignment, obstacle avoidance, cancellation, and actual route traversal. Readiness alone establishes none of those physical outcomes. Inspect the installed behavior tree to record its waypoint pruning radius without changing its parameters.

@@ -1,31 +1,25 @@
 #pragma once
+#include "rosetch_rviz/remote_commands.hpp"
 #include <QObject>
-#include <QByteArray>
-#include <QString>
 #include <libssh/libssh.h>
-
+#include <optional>
 namespace rosetch_rviz {
-struct Credentials {
-  QString host,user,password;
-  int port{22};
-  Credentials()=default;
-  Credentials(const Credentials &)=default;
-  Credentials(Credentials &&)=default;
-  ~Credentials() { password.fill(QChar(0)); }
-};
-
-// Each instance, its libssh session, and all channels belong to one QThread.
+struct RemoteResult { int exit_code = -1; QByteArray output, error; };
 class SshWorker : public QObject {
-  Q_OBJECT
 public:
+  explicit SshWorker(Config config) : config_(std::move(config)) {}
   ~SshWorker() override;
-  virtual void authenticate(Credentials credentials);
-  virtual void execute(quint64 request,const QString &command,int limit_ms=15000);
-Q_SIGNALS:
-  void authenticationFinished(bool success,QString detail);
-  void commandFinished(quint64 request,int status,QByteArray output,QByteArray error);
+  void connectRobot(const QString &host, const QString &username, int port, QByteArray &password);
+  RemoteResult command(const QString &command, int timeout_seconds = 15);
+  QVector<SavedMap> discover();
+  void start(const QString &yaml, const QString &session);
+  bool cleanup();
+  bool connected() const;
 private:
-  ssh_session session_{nullptr};
-  void close();
+  Config config_;
+  ssh_session session_ = nullptr;
+  QString navigation_session_;
+  std::optional<bool> cleanup_result_;
+  void disconnect();
 };
 }

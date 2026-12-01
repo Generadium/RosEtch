@@ -3,19 +3,20 @@ Panels:
     Name: Displays
   - Class: rosetch_rviz/ControlPanel
     Name: RosEtch
-  - Class: rviz_common/Tool Properties
-    Name: Tool Properties
+  - Class: rviz_common/Views
+    Name: Views
 Visualization Manager:
   Class: ""
   Global Options:
+    Background Color: 48; 48; 48
     Fixed Frame: map
-    Background Color: 35; 38; 42
     Frame Rate: 30
   Displays:
     - Class: rviz_default_plugins/Map
-      Name: Selected saved map
+      Name: Saved map
       Enabled: true
       Alpha: 1
+      Color Scheme: map
       Draw Behind: true
       Topic:
         Value: /map
@@ -33,11 +34,10 @@ Visualization Manager:
         History Policy: Keep Last
         Depth: 1
     - Class: rviz_default_plugins/PoseWithCovariance
-      Name: Robot localization
+      Name: Robot position
       Enabled: true
       Shape: Arrow
-      Alpha: 1
-      Color: 40; 155; 240
+      Color: 30; 180; 255
       Topic:
         Value: /amcl_pose
         Reliability Policy: Best Effort
@@ -48,22 +48,23 @@ Visualization Manager:
     - Class: rviz_default_plugins/Interact
     - Class: rviz_default_plugins/MoveCamera
     - Class: rviz_default_plugins/SetInitialPose
-      Covariance x: 0.25
-      Covariance y: 0.25
-      Covariance yaw: 0.06853891909122467
       Topic:
         Value: /initialpose
         Reliability Policy: Reliable
         Durability Policy: Volatile
         History Policy: Keep Last
         Depth: 5
+      Covariance x: 0.25
+      Covariance y: 0.25
+      Covariance yaw: 0.06853891909122467
     - Class: rosetch_rviz/DrawingTool
   Views:
     Current:
       Class: rviz_default_plugins/TopDownOrtho
+      Name: Current View
       Target Frame: map
+      Scale: 45
       Angle: 0
-      Scale: 60
       X: 0
       Y: 0
 Window Geometry:

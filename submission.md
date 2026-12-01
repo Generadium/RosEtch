@@ -24,6 +24,9 @@ RViz launched with the installed RosEtch configuration using software OpenGL. I 
 
 #### Specification review rounds
 
+First Editon
+------------
+
 | Round | Findings | Main changes made |
 | ----- | -------- | ----------------- |
 | 1 | 15 |  GUI-thread delivery was corrected, explicit Start prerequisites and operator localization checks were added, bounds and unknown-area validation were introduced, and Resume was removed in favor of confirmed cancellation followed by Reset. |
@@ -46,3 +49,6 @@ I found five gaps worth resolving before implementation:
 4. **[P2] Define what constitutes valid localization.** [etch-spec.md:409](/home/generadium/Projects/School/ros-etch/etch-spec.md:409) says covariance informs readiness, but provides no acceptance rule. The checklist’s “valid AMCL pose” is also undefined. Specify whether readiness means acknowledgment of the manual estimate or an acceptable localization estimate, then define the corresponding validity, freshness, and covariance checks.
 
 5. **[P2] Define behavior when RViz closes or RosEtch reloads during execution.** [etch-spec.md:391](/home/generadium/Projects/School/ros-etch/etch-spec.md:391) requires reloads for map changes, but does not address pending or unresolved goals. Remote navigation persists independently, while goal tracking resides in the workstation process. Specify orderly shutdown behavior and how unresolved execution is handled across reloads.
+
+Second Edition
+--------------

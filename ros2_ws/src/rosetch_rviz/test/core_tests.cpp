@@ -1,190 +1,122 @@
-#include "rosetch_rviz/navigation_state.hpp"
 #include <gtest/gtest.h>
+#include "rosetch_rviz/config.hpp"
+#include "rosetch_rviz/route_model.hpp"
+#include "rosetch_rviz/remote_commands.hpp"
+#include <action_msgs/msg/goal_status.hpp>
+#include <action_msgs/srv/cancel_goal.hpp>
 #include <cmath>
 #include <limits>
-
 using namespace rosetch_rviz;
 namespace {
-Point point(double x,double y,double z=0) {Point p; p.x=x; p.y=y; p.z=z; return p;}
-nav_msgs::msg::OccupancyGrid map(unsigned size=30,float scale=1) {
-  nav_msgs::msg::OccupancyGrid m;
-  m.header.frame_id="map"; m.info.width=m.info.height=size; m.info.resolution=scale;
-  m.info.origin.orientation.w=1; m.data.resize(size*size,0); m.info.map_load_time.sec=101;
-  return m;
+Point point(double x, double y) { Point p; p.x=x; p.y=y; return p; }
+nav_msgs::msg::OccupancyGrid grid() {
+  nav_msgs::msg::OccupancyGrid m; m.header.frame_id="map"; m.info.width=20; m.info.height=20; m.info.resolution=0.25; m.info.origin.orientation.w=1; m.data.assign(400,0); return m;
 }
-void setCell(nav_msgs::msg::OccupancyGrid &grid,unsigned x,unsigned y,int8_t value) {
-  grid.data.at(y*grid.info.width+x)=value;
 }
-geometry_msgs::msg::PoseWithCovarianceStamped estimate(int seconds=101) {
-  geometry_msgs::msg::PoseWithCovarianceStamped p;
-  p.header.frame_id="map"; p.header.stamp.sec=seconds; p.pose.pose.orientation.w=1; return p;
+TEST(Config, ValidDefaultsAndEndpoint) {
+  auto c=Config::parse("{}",0); EXPECT_EQ(c.container,"MentorPi"); EXPECT_EQ(c.username,"ubuntu");
+  c=Config::parse(R"({"ssh_endpoint":" pi.local ","ssh_port":2222})",0); EXPECT_EQ(c.host,"pi.local"); EXPECT_TRUE(c.username.isEmpty()); EXPECT_EQ(c.ssh_port,2222);
 }
-RouteModel finalized() {
-  RouteModel r; r.begin(point(.25,.25),true); r.sample(point(3.25,.25),true); r.finish(map()); return r;
+TEST(Config, RejectsMalformedAndInvalidValues) {
+  for (auto json : {"", "[]", "null", "{", R"({"ssh_port":0})", R"({"ssh_port":65536})", R"({"ssh_port":22.5})", R"({"need_compile":"false"})", R"({"map_topic":"map"})", R"({"map_frame":" "})", R"({"setup_files":[]})", R"({"container_exec":["docker",""]})", R"({"lifecycle_services":["/one"]})", R"({"remote_environment":{"PATH":"/tmp"}})", R"({"remote_environment":{"HOST":false}})", R"({"ssh_endpoint":"@pi"})", R"({"ssh_endpoint":"u@"})", R"({"ssh_endpoint":"-x@host"})", R"({"ssh_identity_file":""})"}) EXPECT_THROW(Config::parse(json,0), std::runtime_error) << json;
+  EXPECT_THROW(Config::parse(R"({"ros_domain_id":1})",0),std::runtime_error);
+  EXPECT_EQ(Config::parse(R"({"ros_domain_id":232,"ignored":1,"stop_in_container":false})",232).ros_domain_id,232);
 }
-NavigationState loaded(Instant now) {
-  NavigationState s; s.select("/maps/lab.yaml",100000000000LL,now);
-  s.yaml=YamlState::Matched; s.receiveGrid(map()); s.action_available=true;
-  s.lifecycle.fill(true); s.transform_valid=true; s.refresh(now); return s;
+TEST(Remote, QuotingAndDiscoveryProtocol) {
+  EXPECT_EQ(shellQuote("a'b $x"),"'a'\"'\"'b $x'");
+  auto maps=parseMaps("setup banner\nROSETCH_MAPS=[{\"name\":\"lab west\",\"yaml\":\"/maps/lab west.yaml\"},{\"name\":\"bad\",\"yaml\":\"relative.yaml\"}]\nnoise\n");
+  ASSERT_EQ(maps.size(),1); EXPECT_EQ(maps[0].yaml,"/maps/lab west.yaml");
+  EXPECT_THROW(parseMaps("noise"),std::runtime_error);
+  EXPECT_THROW(parseMaps("ROSETCH_MAPS={}\n"),std::runtime_error);
 }
-TEST(Geometry, EqualSubdivisionsAndPerSegmentHeadings) {
-  auto result=RouteProcessor::generate({point(.25,.25),point(1.5,.25),point(1.5,1)},map());
-  ASSERT_TRUE(result)<<result.error;
-  ASSERT_EQ(result.poses.size(),6u);
-  EXPECT_DOUBLE_EQ(result.poses[1].pose.position.x,.25+1.25/3);
-  EXPECT_DOUBLE_EQ(result.poses[4].pose.position.y,.625);
-  EXPECT_DOUBLE_EQ(result.poses.back().pose.position.y,1);
-  for (const auto &pose:result.poses) {
-    const auto &q=pose.pose.orientation;
-    EXPECT_NEAR(q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w,1,1e-14);
-    EXPECT_EQ(pose.header.frame_id,"map");
-  }
-  EXPECT_NEAR(result.poses.back().pose.orientation.z,std::sqrt(.5),1e-14);
+TEST(Remote, ExactCleanupConfirmation) {
+  EXPECT_TRUE(cleanupConfirmed(0,"banner\nROSETCH_STOPPED=abc\nnoise","abc"));
+  for (auto output : {"ROSETCH_STOPPED=abc", "prefixROSETCH_STOPPED=abc\n", "ROSETCH_STOPPED=abcd\n", "ROSETCH_STOPPED=abc\r\n"}) EXPECT_FALSE(cleanupConfirmed(0,output,"abc"));
+  EXPECT_FALSE(cleanupConfirmed(1,"ROSETCH_STOPPED=abc\n","abc"));
 }
-TEST(Geometry, SimplificationStrictToleranceTiesAndFiniteSegments) {
-  auto equal=RouteProcessor::generate({point(1,0),point(1.25,.1),point(1.5,0)},map());
-  ASSERT_TRUE(equal); EXPECT_EQ(equal.poses.size(),2u);
-  auto greater=RouteProcessor::generate({point(1,0),point(1.25,std::nextafter(.1,1.)),point(1.5,0)},map());
-  ASSERT_TRUE(greater); EXPECT_EQ(greater.poses.size(),3u);
-  auto tied=RouteProcessor::generate({point(2,2),point(2.2,2.11),point(2.3,2.11),point(2.5,2)},map());
-  ASSERT_TRUE(tied); ASSERT_EQ(tied.poses.size(),3u); EXPECT_DOUBLE_EQ(tied.poses[1].pose.position.x,2.2);
-  auto backtrack=RouteProcessor::generate({point(2,2),point(3,2),point(2.5,2)},map());
-  ASSERT_TRUE(backtrack); ASSERT_EQ(backtrack.poses.size(),4u);
-  EXPECT_DOUBLE_EQ(backtrack.poses[2].pose.position.x,3);
+TEST(Route, ResamplingAndHeadings) {
+  auto m=grid(); auto r=RouteProcessor::process({point(.125,.125),point(1.325,.125)},m);
+  ASSERT_TRUE(r) << r.error; ASSERT_EQ(r.poses.size(),4u);
+  EXPECT_NEAR(r.poses[1].pose.position.x,.525,1e-12);
+  EXPECT_NEAR(r.poses.back().pose.position.x,1.325,1e-12);
+  for (const auto &p:r.poses) { EXPECT_DOUBLE_EQ(p.pose.orientation.w,1); EXPECT_DOUBLE_EQ(p.pose.orientation.z,0); }
 }
-TEST(Geometry, RejectsInvalidCoordinatesGridAndProjection) {
-  const auto grid=map();
-  for (const auto &stroke:std::vector<std::vector<Point>>{{},{point(1,1)},
-      {point(1,1),point(1,1)},{point(1,1),point(-.1,1)},
-      {point(1,1),point(30,1)},{point(1,1),point(INFINITY,1)},
-      {point(1,1),point(2,1,NAN)}}) EXPECT_FALSE(RouteProcessor::generate(stroke,grid));
-  EXPECT_FALSE(RouteProcessor::generate({point(1,1),point(2,1)},grid,true));
-  auto broken=grid; broken.data.pop_back(); EXPECT_FALSE(RouteProcessor::validGrid(broken));
-  broken=grid; broken.info.resolution=0; EXPECT_FALSE(RouteProcessor::validGrid(broken));
-  broken=grid; broken.info.origin.orientation.w=0; EXPECT_FALSE(RouteProcessor::validGrid(broken));
-  broken=grid; broken.data.back()=42; EXPECT_FALSE(RouteProcessor::validGrid(broken));
+TEST(Route, RdpFiniteSegmentAndStrictTolerance) {
+  auto m=grid();
+  auto straight=RouteProcessor::process({point(.125,.125),point(.625,.225),point(1.125,.125)},m);
+  ASSERT_TRUE(straight); EXPECT_EQ(straight.poses.size(),3u);
+  auto bend=RouteProcessor::process({point(.125,.125),point(.625,.226),point(1.125,.125)},m);
+  ASSERT_TRUE(bend); EXPECT_EQ(bend.poses.size(),5u);
+  auto backtrack=RouteProcessor::process({point(1,.125),point(.125,.125),point(1.5,.125)},m); ASSERT_TRUE(backtrack); EXPECT_LT(backtrack.poses[2].pose.position.x,1);
 }
-TEST(Geometry, OriginalAndSimplifiedLinesBothMustBeKnown) {
-  auto grid=map(100,.01F);
-  const std::vector<Point> stroke{point(.105,.105),point(.305,.185),point(.505,.105)};
-  setCell(grid,30,18,-1); EXPECT_FALSE(RouteProcessor::generate(stroke,grid));
-  setCell(grid,30,18,0); setCell(grid,30,10,-1);
-  EXPECT_FALSE(RouteProcessor::generate(stroke,grid));
+TEST(Route, RejectsInvalidOriginalAndEndpoints) {
+  auto m=grid(); EXPECT_FALSE(RouteProcessor::process({point(-.1,.1),point(1,.1)},m));
+  EXPECT_FALSE(RouteProcessor::process({point(.1,.1),point(5,.1)},m));
+  EXPECT_FALSE(RouteProcessor::process({point(.1,.1),point(1,.1)},m,false));
+  EXPECT_FALSE(RouteProcessor::process({point(.1,.1),point(.1,.1)},m));
+  EXPECT_FALSE(RouteProcessor::process({point(.1,.1),point(std::numeric_limits<double>::infinity(),1)},m));
+  m.data[0]=100; EXPECT_FALSE(RouteProcessor::process({point(.1,.1),point(1,.1)},m));
 }
-TEST(Geometry, SupercoverIncludesEdgesAndCornersWithoutAnUnrelatedColumn) {
-  auto grid=map(); setCell(grid,1,0,-1);
-  EXPECT_FALSE(RouteProcessor::generate({point(.5,.5),point(2.5,2.5)},grid));
-  grid=map(); setCell(grid,0,2,-1);
-  EXPECT_FALSE(RouteProcessor::generate({point(1,1.5),point(1,3.5)},grid));
-  grid=map(); setCell(grid,0,1,-1);
-  const double x=std::nextafter(2.,0.);
-  EXPECT_TRUE(RouteProcessor::generate({point(x,1.25),point(x,1.75)},grid));
-  setCell(grid,2,1,-1);
-  EXPECT_FALSE(RouteProcessor::generate({point(x,1.25),point(x,1.75)},grid));
+TEST(Route, OccupiedCrossingsAllowedAndWaypointsRemoved) {
+  auto m=grid(); m.data[2]=100;
+  auto r=RouteProcessor::process({point(.125,.125),point(1.125,.125)},m);
+  ASSERT_TRUE(r) << r.error; ASSERT_EQ(r.poses.size(),2u); EXPECT_DOUBLE_EQ(r.poses.back().pose.position.x,1.125);
+  m.data[1]=-1; EXPECT_FALSE(RouteProcessor::process({point(.125,.125),point(1.125,.125)},m));
 }
-TEST(Geometry, OccupiedInteriorCandidatesRemovedWithoutResampling) {
-  auto grid=map(100,.1F);
-  for (int x=4;x<=18;++x) setCell(grid,x,2,100);
-  auto result=RouteProcessor::generate({point(.25,.25),point(2.25,.25)},grid);
-  ASSERT_TRUE(result)<<result.error; EXPECT_EQ(result.poses.size(),2u);
-  setCell(grid,2,2,100); EXPECT_FALSE(RouteProcessor::generate({point(.25,.25),point(2.25,.25)},grid));
+TEST(Route, SimplificationShortcutRechecked) {
+  auto m=grid(); m.info.resolution=.025; m.info.width=200; m.info.height=200; m.data.assign(40000,0);
+  m.data[4*200+20]=-1;
+  EXPECT_FALSE(RouteProcessor::process({point(.1,.1125),point(.5,.21),point(.9,.1125)},m));
 }
-TEST(Geometry, RotatedAndTranslatedOriginIsApplied) {
-  auto grid=map(); grid.info.origin.position=point(10,10);
-  grid.info.origin.orientation.z=grid.info.origin.orientation.w=std::sqrt(.5);
-  const std::vector<Point> stroke{point(9.75,10.25),point(9.75,13.25)};
-  EXPECT_TRUE(RouteProcessor::generate(stroke,grid));
-  setCell(grid,2,0,-1); EXPECT_FALSE(RouteProcessor::generate(stroke,grid));
+TEST(Route, CornerAndGridBoundarySupercover) {
+  auto m=grid(); m.info.resolution=1;
+  m.data[1]=-1; EXPECT_FALSE(RouteProcessor::process({point(.5,.5),point(1.5,1.5)},m));
+  m=grid(); m.info.resolution=1; m.data[20]=-1;
+  auto r=RouteProcessor::process({point(std::nextafter(2.0,0.0),1.25),point(std::nextafter(2.0,0.0),1.75)},m);
+  EXPECT_TRUE(r) << r.error;
+  m.data[21]=-1; EXPECT_FALSE(RouteProcessor::process({point(2,1.25),point(2,1.75)},m));
 }
-TEST(RouteLifecycle, SamplesXYAndIncludesDuplicateRelease) {
-  RouteModel r; EXPECT_FALSE(r.begin(point(1,1),false)); ASSERT_TRUE(r.begin(point(1,1),true));
-  r.sample(point(1.02,1,2)); EXPECT_EQ(r.drawing().size(),1u);
-  r.sample(point(1.06,1)); r.sample(point(1.06,1),true);
-  EXPECT_EQ(r.drawing().size(),3u); r.finish(map()); EXPECT_EQ(r.state(),RouteState::Finalized);
-  EXPECT_TRUE(r.reset()); EXPECT_TRUE(r.drawing().empty());
+TEST(Route, RotatedOriginAndNormalizedHeadings) {
+  auto m=grid(); m.info.origin.position.x=10; m.info.origin.position.y=10;
+  m.info.origin.orientation.z=std::sqrt(.5); m.info.origin.orientation.w=std::sqrt(.5);
+  auto r=RouteProcessor::process({point(9.875,10.125),point(9.875,11.125)},m);
+  ASSERT_TRUE(r) << r.error;
+  for(auto &p:r.poses) { EXPECT_NEAR(p.pose.orientation.z,std::sqrt(.5),1e-10); EXPECT_NEAR(p.pose.orientation.w,std::sqrt(.5),1e-10); }
 }
-TEST(RouteLifecycle, RevalidatesCurrentGridAndNeverOverwritesSubmittedSnapshot) {
-  auto r=finalized(); auto grid=map(); setCell(grid,0,0,100);
-  EXPECT_FALSE(r.prepare(grid,true,Instant{})); EXPECT_EQ(r.state(),RouteState::Invalid);
-  EXPECT_TRUE(r.reset());
-  r=finalized(); ASSERT_TRUE(r.prepare(map(),true,Instant{}));
-  EXPECT_FALSE(r.prepare(map(),true,Instant{})); EXPECT_FALSE(r.reset());
-  EXPECT_FALSE(r.submitted().empty()); EXPECT_FALSE(r.begin(point(1,1),true));
+TEST(Model, SamplingReleaseAndReset) {
+  RouteModel model; model.ready=true; ASSERT_TRUE(model.begin(point(.125,.125)));
+  model.sample(point(.13,.125)); EXPECT_EQ(model.drawing.size(),1u);
+  model.sample(point(.625,.125)); EXPECT_EQ(model.drawing.size(),2u);
+  model.release(point(.625,.125),grid()); EXPECT_EQ(model.drawing.size(),3u); EXPECT_EQ(model.execution.state,RouteState::Finalized);
+  EXPECT_FALSE(model.begin(point(.125,.125))); EXPECT_TRUE(model.reset()); EXPECT_TRUE(model.drawing.empty());
 }
-TEST(RouteLifecycle, StopPendingAndLateAcceptanceAlwaysRequestCancellation) {
-  for (bool explicit_stop:{false,true}) {
-    auto r=finalized(); const auto now=Instant{};
-    ASSERT_TRUE(r.prepare(map(),true,now));
-    if (explicit_stop) {EXPECT_FALSE(r.requestStop(true,now));}
-    r.expire(now+std::chrono::seconds(10)); EXPECT_EQ(r.state(),RouteState::Unknown);
-    EXPECT_TRUE(r.accept("uuid",now+std::chrono::seconds(11)));
-    EXPECT_EQ(r.state(),RouteState::Canceling); EXPECT_FALSE(r.reset());
-  }
+TEST(Model, InterruptionRequiresResetAndStartRevalidates) {
+  RouteModel model; model.ready=true; model.begin(point(.125,.125)); model.sample(point(.625,.125)); model.ready=false;
+  model.release(point(1.125,.125),grid()); EXPECT_EQ(model.execution.state,RouteState::Invalid); EXPECT_FALSE(model.canDraw()); EXPECT_TRUE(model.reset());
+  model.ready=true; model.begin(point(.125,.125)); model.release(point(1.125,.125),grid());
+  auto m=grid(); m.data[0]=100; EXPECT_FALSE(model.revalidate(m)); EXPECT_EQ(model.execution.state,RouteState::Invalid);
 }
-TEST(RouteLifecycle, CancelAcknowledgementIsNotTerminationAndRejectionAllowsRetry) {
-  auto r=finalized(); const auto now=Instant{};
-  r.prepare(map(),true,now); r.accept("uuid",now);
-  ASSERT_TRUE(r.requestStop(true,now)); r.cancelReply(true);
-  EXPECT_EQ(r.state(),RouteState::Canceling); EXPECT_FALSE(r.reset());
-  r.cancelReply(false); EXPECT_EQ(r.state(),RouteState::CancelRejected);
-  EXPECT_TRUE(r.requestStop(true,now));
-  r.expire(now+std::chrono::seconds(10)); EXPECT_EQ(r.state(),RouteState::Unknown);
-  EXPECT_FALSE(r.requestStop(false,now)); EXPECT_EQ(r.goalId(),"uuid");
-  r.resolve(RouteState::Succeeded); EXPECT_EQ(r.message(),"Route completed! Reset to start again");
-  EXPECT_FALSE(r.prepare(map(),true,now)); EXPECT_TRUE(r.reset()); EXPECT_TRUE(r.goalId().empty());
+TEST(State, AcceptanceDeadlineAndLateResolution) {
+  NavigationState state; auto t=SteadyClock::now(); state.state=RouteState::Finalized; ASSERT_TRUE(state.submit(t));
+  EXPECT_FALSE(state.canReset()); state.tick(t+std::chrono::seconds(10)); EXPECT_EQ(state.state,RouteState::Unknown);
+  state.accepted(true); EXPECT_EQ(state.state,RouteState::Unknown); state.terminal(action_msgs::msg::GoalStatus::STATUS_SUCCEEDED); EXPECT_EQ(state.state,RouteState::Succeeded); EXPECT_TRUE(state.canReset());
 }
-TEST(RouteLifecycle, AllTerminalOutcomesRetainRouteUntilResetAndIgnoreLateReplies) {
-  for (auto state:{RouteState::Succeeded,RouteState::Canceled,RouteState::Aborted,RouteState::Rejected}) {
-    auto r=finalized(); r.prepare(map(),true,Instant{}); r.accept("uuid",Instant{}); r.resolve(state);
-    r.cancelReply(false); r.loseCommunication(); r.accept("late",Instant{});
-    EXPECT_EQ(r.state(),state); EXPECT_FALSE(r.drawing().empty()); EXPECT_TRUE(r.reset());
-    EXPECT_TRUE(r.waypoints().empty()); EXPECT_TRUE(r.submitted().empty());
-  }
+TEST(State, PendingStopAndCancelNeedsTerminalResult) {
+  NavigationState state; auto t=SteadyClock::now(); state.state=RouteState::Finalized; state.submit(t);
+  EXPECT_FALSE(state.stop(t,false,true)); EXPECT_TRUE(state.cancel_requested); state.accepted(true); EXPECT_TRUE(state.stop(t,true,true));
+  state.cancelReply(action_msgs::srv::CancelGoal::Response::ERROR_NONE); EXPECT_EQ(state.state,RouteState::Canceling); EXPECT_FALSE(state.canReset());
+  state.tick(t+std::chrono::seconds(10)); EXPECT_EQ(state.state,RouteState::Unknown);
+  state.terminal(action_msgs::msg::GoalStatus::STATUS_CANCELED); EXPECT_TRUE(state.canReset());
 }
-TEST(Readiness, MapPathFrameContentsFreshnessAndActionAreIndependentGates) {
-  const auto now=Instant{}; auto s=loaded(now);
-  EXPECT_EQ(s.phase,StartupPhase::Complete); EXPECT_FALSE(s.ready());
-  s.localized=true; EXPECT_TRUE(s.ready());
-  s.yaml=YamlState::WrongPath; s.observed_yaml="/wrong.yaml";
-  EXPECT_FALSE(s.ready()); EXPECT_NE(s.mapReason().find("/wrong.yaml"),std::string::npos);
-  s.yaml=YamlState::Matched;
-  auto grid=map(); grid.header.frame_id="odom"; s.receiveGrid(grid); EXPECT_FALSE(s.ready());
-  grid=map(); grid.info.map_load_time.sec=99; s.receiveGrid(grid); EXPECT_FALSE(s.ready());
-  grid=map(); s.receiveGrid(grid); s.action_available=false; EXPECT_FALSE(s.ready());
+TEST(State, RejectedCancellationRetryAndUnknownGoalRecovery) {
+  NavigationState state; auto t=SteadyClock::now(); state.state=RouteState::Active; EXPECT_TRUE(state.stop(t,true,true));
+  state.cancelReply(action_msgs::srv::CancelGoal::Response::ERROR_REJECTED); EXPECT_EQ(state.state,RouteState::CancelRejected); EXPECT_FALSE(state.canReset());
+  EXPECT_TRUE(state.stop(t,true,true)); state.cancelReply(action_msgs::srv::CancelGoal::Response::ERROR_GOAL_TERMINATED); EXPECT_EQ(state.state,RouteState::Unknown);
+  state.terminal(action_msgs::msg::GoalStatus::STATUS_ABORTED); EXPECT_TRUE(state.canReset());
 }
-TEST(Readiness, ExactlyThirtySecondsFailsAndCannotRecoverWithoutNewRuntime) {
-  const auto now=Instant{}; NavigationState s; s.select("/maps/lab.yaml",100000000000LL,now);
-  s.refresh(now+std::chrono::seconds(30)); EXPECT_EQ(s.phase,StartupPhase::Failed);
-  s.yaml=YamlState::Matched; s.receiveGrid(map()); s.action_available=s.localized=s.transform_valid=true;
-  s.lifecycle.fill(true); s.refresh(now+std::chrono::seconds(31)); EXPECT_FALSE(s.ready());
-}
-TEST(Readiness, InitialPoseReceiptStartsWindowAndScanMayPrecedeIt) {
-  const auto now=Instant{}; auto s=loaded(now);
-  EXPECT_FALSE(s.amclPose(estimate(),now,101000000000LL));
-  auto initial=estimate(1); initial.pose.covariance.fill(1e20);
-  ASSERT_TRUE(s.initialPose(initial,now));
-  EXPECT_FALSE(s.amclPose(estimate(),now-std::chrono::nanoseconds(1),101000000000LL));
-  ASSERT_TRUE(s.amclPose(estimate(95),now+std::chrono::seconds(10),101000000000LL));
-  EXPECT_TRUE(s.ready());
-  ASSERT_TRUE(s.initialPose(estimate(),now+std::chrono::seconds(11))); EXPECT_FALSE(s.ready());
-}
-TEST(Readiness, BadEstimatesAndClockSkewNeverConfirmAndTimeoutRequiresNewInitialPose) {
-  const auto now=Instant{}; auto s=loaded(now); s.initialPose(estimate(),now);
-  auto bad=estimate(); bad.pose.covariance[5]=NAN;
-  EXPECT_FALSE(s.amclPose(bad,now,101000000000LL));
-  bad=estimate(); bad.pose.pose.orientation.w=2; EXPECT_FALSE(s.amclPose(bad,now,101000000000LL));
-  EXPECT_FALSE(s.amclPose(estimate(80),now,101000000000LL));
-  EXPECT_FALSE(s.amclPose(estimate(120),now,101000000000LL));
-  s.refresh(now+std::chrono::seconds(11)); EXPECT_FALSE(s.initial_received);
-  EXPECT_FALSE(s.amclPose(estimate(),now+std::chrono::seconds(11),101000000000LL));
-  EXPECT_FALSE(s.ready());
-}
-TEST(Readiness, ThreeMissedBTRepliesProduceOneLossEventAndRepliesRestoreCommunication) {
-  auto s=loaded(Instant{}); s.localized=true;
-  s.lifecycleTimeout(0); s.lifecycleTimeout(0); EXPECT_FALSE(s.communication_lost);
-  s.lifecycleTimeout(0); EXPECT_TRUE(s.communication_lost); EXPECT_EQ(s.communication_epoch,1u);
-  s.lifecycleTimeout(0); EXPECT_EQ(s.communication_epoch,1u);
-  s.lifecycleReply(0,true); EXPECT_FALSE(s.communication_lost); EXPECT_TRUE(s.ready());
-  s.lifecycleTimeout(1); EXPECT_FALSE(s.ready()); s.lifecycle[1]=true; EXPECT_TRUE(s.ready());
-}
+TEST(State, ActiveStopAttemptsCancellationDuringDiscoveryLoss) {
+  NavigationState state; state.state=RouteState::Active;
+  EXPECT_TRUE(state.stop(SteadyClock::now(),true,false));
+  state.state=RouteState::Unknown;
+  EXPECT_FALSE(state.stop(SteadyClock::now(),true,false));
 }

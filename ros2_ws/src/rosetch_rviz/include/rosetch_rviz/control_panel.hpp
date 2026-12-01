@@ -1,28 +1,24 @@
 #pragma once
-#include <memory>
+#include "rosetch_rviz/runtime.hpp"
 #include <rviz_common/panel.hpp>
-class QLineEdit;
-class QSpinBox;
-class QComboBox;
-class QPushButton;
-class QLabel;
-class QPlainTextEdit;
+#include <QLineEdit>
+#include <QSpinBox>
+#include <QComboBox>
+#include <QPushButton>
+#include <QLabel>
 namespace rosetch_rviz {
-class NavigationClient;
 class ControlPanel : public rviz_common::Panel {
   Q_OBJECT
 public:
-  explicit ControlPanel(QWidget *parent=nullptr);
-  void onInitialize() override;
+  explicit ControlPanel(QWidget *parent = nullptr);
 private:
-  std::shared_ptr<NavigationClient> runtime_;
-  QLineEdit *host_,*username_,*password_;
+  std::shared_ptr<Runtime> runtime_;
+  QLineEdit *host_, *username_, *password_;
   QSpinBox *port_;
   QComboBox *maps_;
-  QPushButton *connect_button_,*start_,*stop_,*reset_;
-  QLabel *status_,*connection_;
-  QPlainTextEdit *diagnostic_;
+  QPushButton *connect_, *start_, *stop_, *reset_;
+  QLabel *status_;
   void refresh();
-  void rebuildMaps();
+  void connectRobot();
 };
 }

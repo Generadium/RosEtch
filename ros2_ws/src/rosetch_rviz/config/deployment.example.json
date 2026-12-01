@@ -4,17 +4,10 @@
   "container_control": ["docker"],
   "container_exec": ["docker", "exec", "-u", "ubuntu"],
   "container": "MentorPi",
-  "setup_files": [
-    "/opt/ros/humble/setup.bash",
-    "/home/ubuntu/ros2_ws/.typerc",
-    "/home/ubuntu/ros2_ws/install/setup.bash"
-  ],
+  "setup_files": ["/opt/ros/humble/setup.bash", "/home/ubuntu/ros2_ws/.typerc", "/home/ubuntu/ros2_ws/install/setup.bash"],
   "need_compile": false,
   "ros_domain_id": 0,
-  "remote_environment": {
-    "HOST": "/",
-    "MASTER": "/"
-  },
+  "remote_environment": {"HOST": "/", "MASTER": "/"},
   "map_frame": "map",
   "base_frame": "base_footprint",
   "map_topic": "/map",

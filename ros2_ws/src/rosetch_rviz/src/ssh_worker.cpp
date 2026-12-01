@@ -1,77 +1,116 @@
 #include "rosetch_rviz/ssh_worker.hpp"
-#include <QElapsedTimer>
 #include <QThread>
-
+#include <chrono>
+#include <iostream>
+#include <stdexcept>
 namespace rosetch_rviz {
-SshWorker::~SshWorker() { close(); }
-void SshWorker::close() {
-  if (!session_) return;
-  ssh_disconnect(session_); ssh_free(session_); session_=nullptr;
+namespace {
+using Clock = std::chrono::steady_clock;
+void waitStep(Clock::time_point deadline) {
+  if (Clock::now() >= deadline) throw std::runtime_error("SSH operation timed out");
+  QThread::msleep(5);
 }
-void SshWorker::authenticate(Credentials credentials) {
-  close();
-  QByteArray password=credentials.password.toUtf8();
-  credentials.password.fill(QChar(0));
-  struct Erase { QByteArray &bytes; ~Erase(){bytes.fill('\0');} } erase{password};
-  auto fail=[&](const QString &reason) { close(); Q_EMIT authenticationFinished(false,reason); };
-  session_=ssh_new();
-  if (!session_) { fail("Cannot allocate an SSH session"); return; }
-  const auto host=credentials.host.toUtf8(),user=credentials.user.toUtf8();
-  unsigned port=static_cast<unsigned>(credentials.port);
-  long seconds=5;
-  if (ssh_options_set(session_,SSH_OPTIONS_HOST,host.constData())!=SSH_OK ||
-      ssh_options_set(session_,SSH_OPTIONS_PORT,&port)!=SSH_OK ||
-      ssh_options_set(session_,SSH_OPTIONS_USER,user.constData())!=SSH_OK ||
-      ssh_options_set(session_,SSH_OPTIONS_TIMEOUT,&seconds)!=SSH_OK || ssh_connect(session_)!=SSH_OK) {
-    fail("SSH connection failed: "+QString::fromUtf8(ssh_get_error(session_))); return;
-  }
-  const auto trust=ssh_session_is_known_server(session_);
-  if (trust!=SSH_KNOWN_HOSTS_OK) {
-    fail(trust==SSH_KNOWN_HOSTS_CHANGED || trust==SSH_KNOWN_HOSTS_OTHER
-      ? "SSH host key changed. Verify the Pi's identity using OpenSSH."
-      : "SSH host key is not trusted. Verify and accept it using OpenSSH first.");
-    return;
-  }
-  if (ssh_userauth_password(session_,nullptr,password.constData())!=SSH_AUTH_SUCCESS) {
-    fail("SSH password authentication failed: "+QString::fromUtf8(ssh_get_error(session_))); return;
-  }
-  Q_EMIT authenticationFinished(true,"SSH authenticated");
 }
-void SshWorker::execute(quint64 request,const QString &command,int limit_ms) {
-  if (!session_ || !ssh_is_connected(session_)) {
-    Q_EMIT commandFinished(request,-1,{},"SSH connection is unavailable"); return;
+SshWorker::~SshWorker() { disconnect(); }
+void SshWorker::disconnect() { if (session_) { ssh_disconnect(session_); ssh_free(session_); session_ = nullptr; } }
+bool SshWorker::connected() const { return session_ && ssh_is_connected(session_); }
+void SshWorker::connectRobot(const QString &host, const QString &username, int port, QByteArray &password) {
+  struct Wipe { QByteArray &value; ~Wipe() { eraseSecret(value); } } wipe{password};
+  disconnect();
+  session_ = ssh_new();
+  if (!session_) throw std::runtime_error("Cannot allocate SSH session");
+  long timeout = 5;
+  const auto h = host.toUtf8(), u = username.toUtf8();
+  if (ssh_options_set(session_, SSH_OPTIONS_HOST, h.constData()) != SSH_OK ||
+      ssh_options_set(session_, SSH_OPTIONS_USER, u.constData()) != SSH_OK ||
+      ssh_options_set(session_, SSH_OPTIONS_PORT, &port) != SSH_OK ||
+      ssh_options_set(session_, SSH_OPTIONS_TIMEOUT, &timeout) != SSH_OK) {
+    disconnect(); throw std::runtime_error("Cannot configure SSH session");
   }
-  auto channel=ssh_channel_new(session_);
-  if (!channel) { Q_EMIT commandFinished(request,-1,{},"Cannot allocate an SSH channel"); return; }
-  const QByteArray encoded=command.toUtf8();
-  QByteArray output,errors;
-  int status=-1;
-  QElapsedTimer elapsed; elapsed.start();
-  if (ssh_channel_open_session(channel)!=SSH_OK ||
-      ssh_channel_request_exec(channel,encoded.constData())!=SSH_OK) {
-    errors=ssh_get_error(session_);
-  } else {
-    bool broken=false;
-    while (!broken && elapsed.elapsed()<limit_ms &&
-           !QThread::currentThread()->isInterruptionRequested()) {
-      for (int stream=0;stream!=2;++stream) {
-        char bytes[8192];
-        const int count=ssh_channel_read_timeout(channel,bytes,sizeof(bytes),stream,25);
-        if (count==SSH_ERROR) { errors="SSH channel read failed"; broken=true; break; }
-        if (count>0) (stream?errors:output).append(bytes,count);
-        if (output.size()+errors.size()>4*1024*1024) {
-          errors="Remote output exceeded four MiB"; broken=true; break;
+  if (ssh_connect(session_) != SSH_OK) { const std::string error = ssh_get_error(session_); disconnect(); throw std::runtime_error("SSH connection failed: " + error); }
+  if (ssh_session_is_known_server(session_) != SSH_KNOWN_HOSTS_OK) {
+    disconnect(); throw std::runtime_error("SSH host key is unknown or changed. Verify the Pi's key with OpenSSH first.");
+  }
+  ssh_set_blocking(session_, 0);
+  const auto deadline = Clock::now() + std::chrono::seconds(5);
+  int rc;
+  try {
+    do { rc = ssh_userauth_password(session_, nullptr, password.constData()); if (rc == SSH_AUTH_AGAIN) waitStep(deadline); } while (rc == SSH_AUTH_AGAIN);
+    if (rc != SSH_AUTH_SUCCESS) throw std::runtime_error("SSH password authentication failed");
+  } catch (...) { disconnect(); throw; }
+  eraseSecret(password);
+  const auto inspect = command(commandWords(config_.container_control + QStringList{"inspect", "--format", "{{.State.Running}}", config_.container}));
+  if (inspect.exit_code != 0) throw std::runtime_error("Container inspection failed: " + inspect.error.toStdString());
+  if (inspect.output.trimmed() == "false") {
+    const auto start = command(commandWords(config_.container_control + QStringList{"start", config_.container}));
+    if (start.exit_code != 0) throw std::runtime_error("Container startup failed: " + start.error.toStdString());
+    const auto verify = command(commandWords(config_.container_control + QStringList{"inspect", "--format", "{{.State.Running}}", config_.container}));
+    if (verify.exit_code != 0 || verify.output.trimmed() != "true") throw std::runtime_error("Container did not enter running state");
+  } else if (inspect.output.trimmed() != "true") throw std::runtime_error("Unexpected container state");
+}
+RemoteResult SshWorker::command(const QString &text, int timeout_seconds) {
+  if (!connected()) throw std::runtime_error("SSH is disconnected");
+  const auto deadline = Clock::now() + std::chrono::seconds(timeout_seconds);
+  ssh_channel channel = ssh_channel_new(session_);
+  if (!channel) throw std::runtime_error("Cannot allocate SSH channel");
+  struct Guard { ssh_channel value; ~Guard() { ssh_channel_free(value); } } guard{channel};
+  auto retry = [&](auto operation) {
+    int rc;
+    do { rc = operation(); if (rc == SSH_AGAIN) waitStep(deadline); } while (rc == SSH_AGAIN);
+    if (rc != SSH_OK) throw std::runtime_error("SSH channel failed: " + std::string(ssh_get_error(session_)));
+  };
+  retry([&] { return ssh_channel_open_session(channel); });
+  const auto bytes = text.toUtf8();
+  retry([&] { return ssh_channel_request_exec(channel, bytes.constData()); });
+  retry([&] { return ssh_channel_send_eof(channel); });
+  RemoteResult result;
+  char buffer[16384];
+  while (true) {
+    bool read_any = false;
+    for (int stream = 0; stream < 2; ++stream) {
+      int n;
+      do {
+        n = ssh_channel_read_nonblocking(channel, buffer, sizeof(buffer), stream);
+        if (n == SSH_ERROR) throw std::runtime_error("SSH channel read failed");
+        if (n > 0) {
+          read_any = true;
+          (stream == 0 ? result.output : result.error).append(buffer, n);
+          if (result.output.size() + result.error.size() > 4 * 1024 * 1024) throw std::runtime_error("Remote output exceeds 4 MiB");
         }
-      }
-      if (ssh_channel_is_eof(channel)) {
-        if (!broken) status=ssh_channel_get_exit_status(channel);
-        break;
-      }
+        if (Clock::now() >= deadline) throw std::runtime_error("Remote command timed out");
+      } while (n > 0);
     }
-    if (status<0 && errors.isEmpty()) errors="SSH command timed out or connection was lost";
+    if (ssh_channel_is_eof(channel) && !read_any) break;
+    waitStep(deadline);
   }
-  ssh_channel_close(channel); ssh_channel_free(channel);
-  if (status<0) close();
-  Q_EMIT commandFinished(request,status,output,errors);
+  while ((result.exit_code = ssh_channel_get_exit_status(channel)) == -1) {
+    if (!ssh_is_connected(session_)) throw std::runtime_error("SSH connection lost before exit status");
+    ssh_event event = ssh_event_new();
+    if (event) { ssh_event_add_session(event, session_); ssh_event_dopoll(event, 0); ssh_event_free(event); }
+    waitStep(deadline);
+  }
+  return result;
+}
+QVector<SavedMap> SshWorker::discover() {
+  const auto result = command(discoveryCommand(config_));
+  if (result.exit_code != 0) throw std::runtime_error("Map discovery failed: " + result.error.toStdString());
+  return parseMaps(result.output);
+}
+void SshWorker::start(const QString &yaml, const QString &session) {
+  navigation_session_ = session; cleanup_result_.reset();
+  const auto result = command(startupCommand(config_, yaml, session));
+  if (result.exit_code != 0) throw std::runtime_error("Navigation startup failed: " + result.error.toStdString());
+}
+bool SshWorker::cleanup() {
+  if (navigation_session_.isEmpty()) return true;
+  if (cleanup_result_) return *cleanup_result_;
+  cleanup_result_ = false;
+  std::cerr << "RosEtch cleanup starts for session " << navigation_session_.toStdString() << std::endl;
+  try {
+    const auto result = command(cleanupCommand(config_, navigation_session_), 15);
+    cleanup_result_ = cleanupConfirmed(result.exit_code, result.output, navigation_session_);
+  } catch (const std::exception &error) { std::cerr << "RosEtch cleanup: " << error.what() << std::endl; }
+  std::cerr << "RosEtch cleanup " << (*cleanup_result_ ? "confirmed" : "failed") << " for session " << navigation_session_.toStdString() << std::endl;
+  return *cleanup_result_;
 }
 }
