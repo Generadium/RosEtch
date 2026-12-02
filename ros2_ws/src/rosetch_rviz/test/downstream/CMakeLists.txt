@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.16)
+project(rosetch_consumer LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 17)
+find_package(rosetch_rviz REQUIRED)
+add_executable(core_consumer core.cpp)
+target_link_libraries(core_consumer rosetch_rviz::rosetch_core)
+add_executable(plugin_consumer plugins.cpp)
+target_link_libraries(plugin_consumer rosetch_rviz::rosetch_rviz_plugins)

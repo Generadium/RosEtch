@@ -15,6 +15,7 @@ public:
   std::unique_ptr<RobotConnection> connection;
   std::unique_ptr<NavigationClient> navigation;
   bool canConnect() const;
+  bool stopping() const { return stopping_.load(); }
   void connectRobot(const QString &host, const QString &user, int port, QByteArray password);
   void selectMap(int index);
   QString status() const;

@@ -101,6 +101,22 @@ TEST(State, AcceptanceDeadlineAndLateResolution) {
   EXPECT_FALSE(state.canReset()); state.tick(t+std::chrono::seconds(10)); EXPECT_EQ(state.state,RouteState::Unknown);
   state.accepted(true); EXPECT_EQ(state.state,RouteState::Unknown); state.terminal(action_msgs::msg::GoalStatus::STATUS_SUCCEEDED); EXPECT_EQ(state.state,RouteState::Succeeded); EXPECT_TRUE(state.canReset());
 }
+TEST(State, MissingGoalHandlePromptsRestartAfterRecoveryWindow) {
+  NavigationState state; const auto t=SteadyClock::now(); state.state=RouteState::Finalized; ASSERT_TRUE(state.submit(t));
+  state.tick(t+std::chrono::seconds(10)); ASSERT_EQ(state.state,RouteState::Unknown);
+  EXPECT_EQ(state.status(t+std::chrono::seconds(39)),"Execution unknown");
+  EXPECT_NE(state.status(t+std::chrono::seconds(40)).find("restart RosEtch"),std::string::npos);
+  EXPECT_FALSE(state.canReset()); EXPECT_FALSE(state.submit(t+std::chrono::seconds(40)));
+  state.accepted(true);
+  EXPECT_EQ(state.status(t+std::chrono::seconds(41)),"Execution unknown");
+  EXPECT_FALSE(state.canReset());
+  state.terminal(action_msgs::msg::GoalStatus::STATUS_SUCCEEDED); EXPECT_TRUE(state.canReset());
+}
+TEST(State, MissingHandleCanStillResolveThroughLateRejection) {
+  NavigationState state; const auto t=SteadyClock::now(); state.state=RouteState::Finalized; ASSERT_TRUE(state.submit(t));
+  state.tick(t+std::chrono::seconds(40)); ASSERT_EQ(state.state,RouteState::Unknown);
+  state.accepted(false); EXPECT_EQ(state.state,RouteState::Rejected); EXPECT_TRUE(state.canReset());
+}
 TEST(State, PendingStopAndCancelNeedsTerminalResult) {
   NavigationState state; auto t=SteadyClock::now(); state.state=RouteState::Finalized; state.submit(t);
   EXPECT_FALSE(state.stop(t,false,true)); EXPECT_TRUE(state.cancel_requested); state.accepted(true); EXPECT_TRUE(state.stop(t,true,true));
@@ -112,6 +128,7 @@ TEST(State, RejectedCancellationRetryAndUnknownGoalRecovery) {
   NavigationState state; auto t=SteadyClock::now(); state.state=RouteState::Active; EXPECT_TRUE(state.stop(t,true,true));
   state.cancelReply(action_msgs::srv::CancelGoal::Response::ERROR_REJECTED); EXPECT_EQ(state.state,RouteState::CancelRejected); EXPECT_FALSE(state.canReset());
   EXPECT_TRUE(state.stop(t,true,true)); state.cancelReply(action_msgs::srv::CancelGoal::Response::ERROR_GOAL_TERMINATED); EXPECT_EQ(state.state,RouteState::Unknown);
+  state.cancelReply(action_msgs::srv::CancelGoal::Response::ERROR_UNKNOWN_GOAL_ID); EXPECT_EQ(state.state,RouteState::Unknown); EXPECT_FALSE(state.canReset());
   state.terminal(action_msgs::msg::GoalStatus::STATUS_ABORTED); EXPECT_TRUE(state.canReset());
 }
 TEST(State, ActiveStopAttemptsCancellationDuringDiscoveryLoss) {

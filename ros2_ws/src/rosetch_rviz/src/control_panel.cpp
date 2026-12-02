@@ -57,7 +57,7 @@ void ControlPanel::refresh() {
   connect_->setEnabled(runtime_->canConnect());
   for (auto *field : {host_, username_, password_}) field->setEnabled(runtime_->canConnect());
   port_->setEnabled(runtime_->canConnect());
-  maps_->setEnabled(connection && connection->reachable && !connection->busy && !selected);
+  maps_->setEnabled(!runtime_->stopping() && connection && connection->reachable && !connection->busy && !selected);
   {
     QSignalBlocker block(maps_);
     bool matches = connection && maps_->count() == connection->maps.size() + 1;
@@ -66,7 +66,7 @@ void ControlPanel::refresh() {
     if (selected) maps_->setCurrentIndex(maps_->findData(runtime_->route.selected_yaml));
     else maps_->setCurrentIndex(0);
   }
-  for (auto *button : {start_, stop_, reset_}) button->setEnabled(selected);
+  for (auto *button : {start_, stop_, reset_}) button->setEnabled(!runtime_->stopping() && selected);
   status_->setText(runtime_->status());
 }
 }

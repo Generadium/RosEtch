@@ -8,10 +8,12 @@ bool NavigationState::unresolved() const {
 bool NavigationState::canReset() const { return state == RouteState::Invalid || state == RouteState::Finalized || (!unresolved() && state != RouteState::Empty && state != RouteState::Drawing); }
 bool NavigationState::submit(SteadyTime now) {
   if (state != RouteState::Finalized) return false;
-  state = RouteState::Pending; cancel_requested = false; acceptance_deadline_ = now + std::chrono::seconds(10); cancel_deadline_ = {}; return true;
+  state = RouteState::Pending; cancel_requested = false; response_pending_ = true;
+  acceptance_deadline_ = now + std::chrono::seconds(10); cancel_deadline_ = {}; return true;
 }
 void NavigationState::accepted(bool ok) {
   if (!unresolved()) return;
+  response_pending_ = false;
   if (!ok) { state = RouteState::Rejected; return; }
   if (state == RouteState::Pending) state = RouteState::Active;
 }
@@ -41,7 +43,10 @@ void NavigationState::tick(SteadyTime now) {
   if (state == RouteState::Pending && now >= acceptance_deadline_) state = RouteState::Unknown;
   if (unresolved() && cancel_deadline_ != SteadyTime{} && now >= cancel_deadline_) state = RouteState::Unknown;
 }
-std::string NavigationState::status() const {
+bool NavigationState::awaitingHandleExpired(SteadyTime now) const {
+  return state == RouteState::Unknown && response_pending_ && now >= acceptance_deadline_ + std::chrono::seconds(30);
+}
+std::string NavigationState::status(SteadyTime now) const {
   switch (state) {
     case RouteState::Empty: return "Ready to draw";
     case RouteState::Drawing: return "Drawing";
@@ -55,7 +60,10 @@ std::string NavigationState::status() const {
     case RouteState::Rejected: return "Goal rejected; Reset to draw again";
     case RouteState::Aborted: return "Navigation aborted; Reset to draw again";
     case RouteState::CancelRejected: return "Cancellation rejected; Stop to retry";
-    case RouteState::Unknown: return "Execution unknown";
+    case RouteState::Unknown:
+      if (awaitingHandleExpired(now))
+        return "Execution unknown: no goal handle received within the recovery deadline. Reboot the robot and restart RosEtch.";
+      return "Execution unknown";
   }
   return "Execution unknown";
 }

@@ -13,7 +13,7 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(LIBSSH REQUIRED IMPORTED_TARGET libssh)
 set(ROSETCH_DEPS rclcpp rclcpp_action visualization_msgs nav2_msgs nav_msgs geometry_msgs rcl_interfaces lifecycle_msgs action_msgs std_srvs tf2 tf2_ros)
 add_library(rosetch_core SHARED
-  src/config.cpp src/remote_commands.cpp src/route_processor.cpp src/navigation_state.cpp
+  src/config.cpp src/remote_commands.cpp src/session_journal.cpp src/route_processor.cpp src/navigation_state.cpp
   src/route_model.cpp src/ssh_worker.cpp src/robot_connection.cpp src/navigation_client.cpp src/runtime.cpp
   include/rosetch_rviz/route_model.hpp include/rosetch_rviz/robot_connection.hpp
   include/rosetch_rviz/navigation_client.hpp include/rosetch_rviz/runtime.hpp)
@@ -34,6 +34,11 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(core_tests test/core_tests.cpp)
   target_link_libraries(core_tests rosetch_core)
+  add_executable(session_fixture test/session_fixture.cpp)
+  target_link_libraries(session_fixture rosetch_core)
+  ament_add_gtest(session_tests test/session_tests.cpp)
+  target_link_libraries(session_tests rosetch_core)
+  add_dependencies(session_tests session_fixture)
   ament_add_gtest(runtime_tests test/runtime_tests.cpp TIMEOUT 180)
   target_link_libraries(runtime_tests rosetch_core)
   ament_add_gtest(plugin_tests test/plugin_tests.cpp TIMEOUT 30)
@@ -44,7 +49,13 @@ if(BUILD_TESTING)
   target_link_libraries(remote_fixture rosetch_core)
   add_test(NAME remote_programs COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/remote_programs.py $<TARGET_FILE:remote_fixture>)
   set_tests_properties(remote_programs PROPERTIES TIMEOUT 30)
+  add_test(NAME cmake_exports COMMAND ${CMAKE_COMMAND}
+    -DCONSUMER_SOURCE=${CMAKE_CURRENT_SOURCE_DIR}/test/downstream
+    -DCONSUMER_BINARY=${CMAKE_CURRENT_BINARY_DIR}/downstream
+    -DROSETCH_PACKAGE_DIR=${CMAKE_INSTALL_PREFIX}/share/${PROJECT_NAME}/cmake
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/test/cmake_exports.cmake)
+  set_tests_properties(cmake_exports PROPERTIES TIMEOUT 120)
 endif()
 ament_export_targets(rosetchTargets HAS_LIBRARY_TARGET)
-ament_export_dependencies(${ROSETCH_DEPS})
-ament_package()
+ament_export_dependencies(${ROSETCH_DEPS} rviz_common rviz_rendering pluginlib)
+ament_package(CONFIG_EXTRAS cmake/rosetch_dependencies.cmake)

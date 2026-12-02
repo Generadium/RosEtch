@@ -58,6 +58,71 @@ TEST_F(PluginTest, InvalidConfigurationPreventsConnection) {
   EXPECT_FALSE(panel->findChild<QPushButton *>("connectToPi")->isEnabled());
   EXPECT_TRUE(panel->findChild<QLabel *>("navigationStatus")->text().startsWith("Initialization error:"));
 }
+TEST_F(PluginTest, ShutdownDuringMapSelectionPreventsStartup) {
+  QTemporaryFile config;
+  ASSERT_TRUE(config.open());
+  config.write(R"({"ros_domain_id":230})");
+  config.flush();
+  qputenv("ROSETCH_CONFIG", config.fileName().toUtf8());
+  auto runtime = Runtime::acquire();
+  ASSERT_TRUE(runtime->initialization_error.isEmpty());
+  runtime->connection->reachable = true;
+  runtime->connection->maps.push_back({"test", "/maps/test.yaml"});
+  bool shutdown_requested = false;
+  QObject::connect(runtime->navigation.get(), &NavigationClient::changed, runtime.get(), [&] {
+    if (shutdown_requested || !runtime->navigation->startupRequested()) return;
+    shutdown_requested = true;
+    // Simulate ROS shutdown interrupting selection before SSH startup is queued.
+    std::thread signal_thread([runtime] { runtime->shutdown(); });
+    signal_thread.join();
+  });
+  runtime->selectMap(0);
+  EXPECT_TRUE(shutdown_requested);
+  EXPECT_FALSE(runtime->connection->busy);
+  EXPECT_EQ(runtime->status(), "Shutting down");
+}
+TEST_F(PluginTest, ShutdownRejectsFurtherSshOperations) {
+  RobotConnection startup(Config{});
+  startup.reachable = true;
+  ASSERT_TRUE(startup.shutdown());
+  startup.start("/maps/test.yaml", "post-shutdown-session");
+  EXPECT_FALSE(startup.busy);
+  EXPECT_EQ(startup.status, "Connect to Pi");
+
+  RobotConnection reconnect(Config{});
+  ASSERT_TRUE(reconnect.shutdown());
+  reconnect.connectRobot("127.0.0.1", "test", 1, QByteArray("test-password"));
+  EXPECT_FALSE(reconnect.busy);
+  EXPECT_EQ(reconnect.status, "Connect to Pi");
+}
+TEST_F(PluginTest, StartupNotificationShutdownCleansAdmittedSession) {
+  RobotConnection connection(Config{});
+  connection.reachable = true;
+  bool notified = false, cleanup_confirmed = true;
+  QObject::connect(&connection, &RobotConnection::changed, &connection, [&] {
+    if (notified) return;
+    notified = true;
+    cleanup_confirmed = connection.shutdown();
+  });
+  connection.start("/maps/test.yaml", "admitted-session");
+  EXPECT_TRUE(notified);
+  // With no SSH connection, cleanup of an admitted session must fail, rather
+  // than report success because startup had not yet reached the worker queue.
+  EXPECT_FALSE(cleanup_confirmed);
+  EXPECT_FALSE(connection.shutdown());
+}
+TEST_F(PluginTest, ShutdownDisablesMapAndRouteControls) {
+  QTemporaryFile config; ASSERT_TRUE(config.open()); config.write(R"({"ros_domain_id":230})"); config.flush(); qputenv("ROSETCH_CONFIG",config.fileName().toUtf8());
+  pluginlib::ClassLoader<rviz_common::Panel> panels("rviz_common","rviz_common::Panel");
+  auto panel=panels.createSharedInstance("rosetch_rviz/ControlPanel");
+  auto runtime=Runtime::acquire(); ASSERT_TRUE(runtime->initialization_error.isEmpty());
+  ASSERT_TRUE(runtime->navigation->selectMap("/maps/plugin-test.yaml"));
+  for (auto name : {"startRoute","stopRoute","resetRoute"}) EXPECT_TRUE(panel->findChild<QPushButton *>(name)->isEnabled());
+  runtime->shutdown();
+  for (auto name : {"connectToPi","startRoute","stopRoute","resetRoute"}) EXPECT_FALSE(panel->findChild<QPushButton *>(name)->isEnabled());
+  EXPECT_FALSE(panel->findChild<QComboBox *>("savedMap")->isEnabled());
+  EXPECT_EQ(panel->findChild<QLabel *>("navigationStatus")->text(),"Shutting down");
+}
 TEST_F(PluginTest, RosPreShutdownSynchronizesWithAnotherShutdownRequest) {
   QTemporaryFile config; ASSERT_TRUE(config.open()); config.write(R"({"ros_domain_id":230})"); config.flush(); qputenv("ROSETCH_CONFIG",config.fileName().toUtf8());
   auto runtime=Runtime::acquire(); ASSERT_TRUE(runtime->initialization_error.isEmpty());

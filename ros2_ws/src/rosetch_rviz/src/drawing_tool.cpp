@@ -17,12 +17,13 @@ void DrawingTool::activate() { setStatus("Drag the left mouse button to draw one
 void DrawingTool::interrupt(const QString &reason) { if (dragging_ && runtime_) runtime_->route.invalidate(reason); dragging_ = false; }
 void DrawingTool::deactivate() { interrupt("Drawing tool deactivated; Reset to draw again"); }
 bool DrawingTool::project(rviz_common::ViewportMouseEvent &event, Point &point) {
-  if (!event.panel || !runtime_) return false;
+  if (!event.panel || !context_ || !runtime_) return false;
   auto *viewport = rviz_rendering::RenderWindowOgreAdapter::getOgreViewport(event.panel->getRenderWindow());
   if (!viewport || !viewport->getCamera() || viewport->getActualWidth() == 0 || viewport->getActualHeight() == 0) return false;
   Ogre::Vector3 origin; Ogre::Quaternion rotation;
-  geometry_msgs::msg::Pose identity; identity.orientation.w = 1;
-  if (!context_->getFrameManager()->transform(runtime_->config.map_frame.toStdString(), rclcpp::Time(0), identity, origin, rotation)) return false;
+  // Let RViz supply its own clock type for the latest map-to-fixed transform.
+  // A default rclcpp::Time(0) uses system time and throws with RViz's ROS clock.
+  if (!context_->getFrameManager()->getTransform(runtime_->config.map_frame.toStdString(), origin, rotation)) return false;
   const Ogre::Vector3 normal = rotation * Ogre::Vector3::UNIT_Z;
   const auto ray = viewport->getCamera()->getCameraToViewportRay(
     static_cast<float>(event.x * event.device_pixel_ratio) / viewport->getActualWidth(),

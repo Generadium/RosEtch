@@ -22,10 +22,12 @@ Prompted with "Verify that you can build and run the project in the current git 
 RViz launched with the installed RosEtch configuration using software OpenGL. I confirmed that /rosetch_client appeared, reached map discovery, and shut down cleanly. The check used a simulated robot connection. Live MentorPi navigation remains unverified.
 
 
-#### Specification review rounds
+### Specification review
 
 First Editon
 ------------
+
+Prompting Codex (ChatGPT 6.1 Sol High Thinking) with "Please review the etch-spec.md specification document." produced:
 
 | Round | Findings | Main changes made |
 | ----- | -------- | ----------------- |
@@ -35,8 +37,6 @@ First Editon
 | 4 | 4 | Corrected the occupied-cell value to `100`, addressed occupancy classification localization readiness, supported map modes, default-tree waypoint pruning. |
 | 5 | 3 | Added an initial communication-loss criterion using three attempts with a two-second response limit and a reload fallback.|
 | 6 | 5| Added synchronized system clocks with `use_sim_time=false` and changed the timing outcome from pose validity to a timestamp-check pass.|
-
-Prompting Codex (ChatGPT 6.1 Sol High Thinking) with "Please review the etch-spec.md specification document." produced:
 
 I found five gaps worth resolving before implementation:
 
@@ -52,3 +52,58 @@ I found five gaps worth resolving before implementation:
 
 Second Edition
 --------------
+
+Prompting Codex (ChatGPT 6.1 Sol X-High Thinking) with "Please review the etch-spec.md specification document." produced:
+
+| Round | Findings | Main changes made |
+|-------|----------|-------------------|
+| 1 |  5  |  | Recovery goals more broad, AMCL confirmation, execution of Nav2 post-workstation failure |
+| 2 |  4  |  | Stop handling modified, clock skew for map verification, cancellation rejection scope |
+| 3 |  4  |  | Cleanup failure protocol expansion, missing goal recovery scope, AMCL delay definition |
+
+Final review, strike through indicates findings deemed not relevant.
+
+I found four substantive issues in etch-spec.md:
+
+1. [P1] Recovery cannot handle a missing goal acknowledgment.
+   Lines 755–774 put execution into Execution unknown when acceptance times out, but recovery requires a retained goal handle. If acknowledgment never arrives, recovery cannot start—and its 30-second timeout cannot provide the promised guidance. A result request also returns a result, not a goal handle. Define separate outcomes for missing acknowledgment, result timeout, and an unknown goal UUID, including when cleanup or a robot reboot is required.
+2. [P1] Delayed AMCL output can falsely confirm a new initial pose.
+   Lines 685–689 accept an AMCL message received after the workstation observes /initialpose, even when its scan predates that submission. An already queued estimate can therefore confirm the previous localization. This matters because the saved robot configuration initializes AMCL automatically, and Humble AMCL stamps estimates with scan time. Define stronger evidence that the new initialization took effect, or require explicit operator confirmation. Also specify when AMCL restart or deactivation invalidates the latched confirmation.
+3. [P2] A failed cleanup permanently prevents another attempt.
+   Lines 286–290 require every subsequent cleanup call to return the first recorded outcome. If startup cleanup fails during a temporary SSH interruption, normal shutdown cannot retry after connectivity returns; detached navigation processes can remain running. Coalesce concurrent cleanup requests and retain confirmed success, but allow a later attempt after failure.
+4. [P2] Nondefault ROS configuration has no complete RViz contract.
+   ~~The deployment JSON supports configurable topics and frames, but the supplied RViz displays and initial-pose tool use the defaults described at lines 438–470. Changing the client configuration alone can leave the map invisible or send initial poses to a topic the client never observes. The README explains manual RViz edits; make that a normative deployment requirement in the spec, or require automatic propagation. Include acceptance with nondefault names.~~
+
+The deployment acceptance criteria also need measurable pass conditions: “a route has successfully been completed” does not establish how closely the robot followed the drawing, especially given the acknowledged waypoint pruning. Define representative routes, permitted deviation, heading error, and cancellation latency.
+
+No files changed.
+
+### Implementation review
+
+| Round | Findings | Main changes made |
+|-------|----------|-------------------|
+| 1 |  3  | Shutdown does not permit new goals, cleanup confirmation scope clarification, CMake target expansion |         
+| 2 |  1  | Empty map diagnostics |
+
+Prompting Codex (GPT 6.1-Sol X-High) with "Review the current implementation of RosEtch." produced:
+Found one low-priority issue:
+
+- [P3] Empty-map diagnostics are hidden — runtime.cpp:64. When discovery returns no supported maps, the connection records “No supported saved maps found,” but the panel displays “Select a saved map” beside an empty selector. Confirmed with a runtime reproducer. Preserve the connection status until map selection begins.
+
+The isolated build and all six test suites passed, covering 70 tests and downstream compilation. No high-priority implementation defects found.
+
+Graphical checks intermittently crashed inside X11/Mesa, including with RosEtch removed. Live MentorPi behavior remains unverified. Repository files were unchanged.
+
+#### Confirmation
+
+Prompting Codex (GPT 6.1-Sol X-High) with "Does the current implementation fully implement the etch-spec.md specification?" produced:
+
+I found no remaining known unimplemented software requirement in the revised etch-spec.md. The earlier cleanup and deadline gaps are 
+addressed.
+
+The build, all five automated test suites, and RViz smoke checks passed.
+
+Full end-to-end compliance remains unverified. Section 3.4 still requires live MentorPi checks for localization accuracy, waypoint 
+following, obstacle avoidance, completion, cancellation, cleanup, and preservation of factory bringup.
+
+

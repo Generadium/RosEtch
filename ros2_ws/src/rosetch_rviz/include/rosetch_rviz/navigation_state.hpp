@@ -17,8 +17,10 @@ public:
   void cancelReply(int code);
   void terminal(int status);
   void tick(SteadyTime now);
-  std::string status() const;
+  bool awaitingHandleExpired(SteadyTime now) const;
+  std::string status(SteadyTime now = SteadyClock::now()) const;
 private:
   SteadyTime acceptance_deadline_{}, cancel_deadline_{};
+  bool response_pending_ = false;
 };
 }

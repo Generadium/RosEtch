@@ -10,12 +10,26 @@ void waitStep(Clock::time_point deadline) {
   if (Clock::now() >= deadline) throw std::runtime_error("SSH operation timed out");
   QThread::msleep(5);
 }
+QString serverKey(ssh_session session) {
+  ssh_key key = nullptr;
+  if (ssh_get_server_publickey(session, &key) != SSH_OK) throw std::runtime_error("Cannot read verified SSH host key");
+  unsigned char *hash = nullptr; size_t length = 0;
+  const int result = ssh_get_publickey_hash(key, SSH_PUBLICKEY_HASH_SHA256, &hash, &length);
+  ssh_key_free(key);
+  if (result != SSH_OK) { ssh_clean_pubkey_hash(&hash); throw std::runtime_error("Cannot fingerprint verified SSH host key"); }
+  const auto fingerprint = QString::fromLatin1(QByteArray(reinterpret_cast<char *>(hash), static_cast<int>(length)).toHex());
+  ssh_clean_pubkey_hash(&hash);
+  return fingerprint;
+}
 }
 SshWorker::~SshWorker() { disconnect(); }
 void SshWorker::disconnect() { if (session_) { ssh_disconnect(session_); ssh_free(session_); session_ = nullptr; } }
 bool SshWorker::connected() const { return session_ && ssh_is_connected(session_); }
 void SshWorker::connectRobot(const QString &host, const QString &username, int port, QByteArray &password) {
   struct Wipe { QByteArray &value; ~Wipe() { eraseSecret(value); } } wipe{password};
+  if (journal_ && !journal_->session().isEmpty() && !cleanup_result_.value_or(false))
+    throw std::runtime_error("Previous session cleanup is unconfirmed. Reboot the robot and restart RosEtch.");
+  journal_.reset(); navigation_session_.clear(); cleanup_result_.reset(); recovered_session_ = false;
   disconnect();
   session_ = ssh_new();
   if (!session_) throw std::runtime_error("Cannot allocate SSH session");
@@ -39,6 +53,8 @@ void SshWorker::connectRobot(const QString &host, const QString &username, int p
     if (rc != SSH_AUTH_SUCCESS) throw std::runtime_error("SSH password authentication failed");
   } catch (...) { disconnect(); throw; }
   eraseSecret(password);
+  // Authentication and host-key trust precede any ownership or recovery action.
+  journal_ = std::make_unique<SessionJournal>(serverKey(session_), config_);
   const auto inspect = command(commandWords(config_.container_control + QStringList{"inspect", "--format", "{{.State.Running}}", config_.container}));
   if (inspect.exit_code != 0) throw std::runtime_error("Container inspection failed: " + inspect.error.toStdString());
   if (inspect.output.trimmed() == "false") {
@@ -47,6 +63,10 @@ void SshWorker::connectRobot(const QString &host, const QString &username, int p
     const auto verify = command(commandWords(config_.container_control + QStringList{"inspect", "--format", "{{.State.Running}}", config_.container}));
     if (verify.exit_code != 0 || verify.output.trimmed() != "true") throw std::runtime_error("Container did not enter running state");
   } else if (inspect.output.trimmed() != "true") throw std::runtime_error("Unexpected container state");
+  if (!journal_->session().isEmpty()) {
+    navigation_session_ = journal_->session(); recovered_session_ = true;
+    if (!cleanup()) throw std::runtime_error("Previous RosEtch session cleanup is unconfirmed and will not be retried. Reboot the robot; after verifying it is stopped, archive its workstation session record before reconnecting.");
+  }
 }
 RemoteResult SshWorker::command(const QString &text, int timeout_seconds) {
   if (!connected()) throw std::runtime_error("SSH is disconnected");
@@ -98,17 +118,24 @@ QVector<SavedMap> SshWorker::discover() {
 }
 void SshWorker::start(const QString &yaml, const QString &session) {
   navigation_session_ = session; cleanup_result_.reset();
+  if (!journal_) throw std::runtime_error("No authenticated session ownership; navigation startup blocked");
+  journal_->begin(session);
   const auto result = command(startupCommand(config_, yaml, session));
   if (result.exit_code != 0) throw std::runtime_error("Navigation startup failed: " + result.error.toStdString());
+  journal_->launchConfirmed();
 }
 bool SshWorker::cleanup() {
   if (navigation_session_.isEmpty()) return true;
   if (cleanup_result_) return *cleanup_result_;
   cleanup_result_ = false;
-  std::cerr << "RosEtch cleanup starts for session " << navigation_session_.toStdString() << std::endl;
   try {
-    const auto result = command(cleanupCommand(config_, navigation_session_), 15);
-    cleanup_result_ = cleanupConfirmed(result.exit_code, result.output, navigation_session_);
+    if (journal_ && journal_->session() == navigation_session_) {
+      cleanup_result_ = journal_->cleanup([this](const QString &session) {
+        std::cerr << "RosEtch cleanup starts for session " << session.toStdString() << std::endl;
+        const auto result = command(cleanupCommand(config_, session), 15);
+        return cleanupConfirmed(result.exit_code, result.output, session);
+      });
+    }
   } catch (const std::exception &error) { std::cerr << "RosEtch cleanup: " << error.what() << std::endl; }
   std::cerr << "RosEtch cleanup " << (*cleanup_result_ ? "confirmed" : "failed") << " for session " << navigation_session_.toStdString() << std::endl;
   return *cleanup_result_;

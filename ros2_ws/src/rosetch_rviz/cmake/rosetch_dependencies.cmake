@@ -1,0 +1,6 @@
+include(CMakeFindDependencyMacro)
+find_dependency(Qt5 COMPONENTS Widgets)
+find_dependency(PkgConfig)
+if(NOT TARGET PkgConfig::LIBSSH)
+  pkg_check_modules(LIBSSH REQUIRED IMPORTED_TARGET libssh)
+endif()

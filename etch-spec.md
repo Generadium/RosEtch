@@ -95,6 +95,7 @@ ros-etch/
 │   │   ├── route_processor.hpp
 │   │   ├── navigation_client.hpp
 │   │   ├── robot_connection.hpp
+│   │   ├── session_journal.hpp
 |   |   └── ssh_worker.hpp
 │   ├── src/
 │   │   ├── drawing_tool.cpp
@@ -104,6 +105,7 @@ ros-etch/
 │   │   ├── navigation_client.cpp
 │   │   ├── navigation_state.cpp
 │   │   ├── robot_connection.cpp
+│   │   ├── session_journal.cpp
 │   │   └── ssh_worker.cpp
 │   └── config/rosetch.rviz
 ├── README.md
@@ -128,6 +130,7 @@ Implementation contract for RosEtch
 | SSH connection timeout | Configured as 5 seconds |
 | Ordinary remote command limit | 15 seconds |
 | Cleanup remote command limit | 15 seconds, including the total of the signalling periods described later|
+| Previous navigation interface wait | Up to 15 seconds after confirmed recovery cleanup; checked every 100 ms before enabling map selection. |
 | Remote output limit | A command fails if combined stdout and stderr exceed 4 MiB |
 | Robot side helper dependencies | Existing Python 3; existing PyYAML for map discovery. Helpers execute transiently without installing files. |
 | Configuration initialization | Missing, unreadable, malformed, or invalid `ROSETCH_CONFIG` produces an initialization error and prevents connection. |
@@ -247,12 +250,13 @@ not validate the remaining image header or pixel payload.
 
 Each listed map contains its YAML basename and absolute YAML path. Actual load verification occurs after navigation startup: 
 the map server’s yaml_filename must match the selected path after path cleaning; the received occupancy grid must use 
-the configured map frame, and have map_load_time at or after the selection timestamp (workstation ROS time). 
+the configured map frame, and have map_load_time at or after the selection timestamp (ROS workstation time).
 RosEtch requests only the `yaml_filename` from the configured map-parameter service. A valid response 
 contains exactly one string value.
 
-Once a map is selected, map verification and action-server (lifecycles, tf availability, etc.) startup 
+Once a map is selected, map verification and action-server (lifecycles, etc.) startup
 have a 60-second steady-clock deadline which starts once a map is selected from the dropdown menu.
+Manual localization may occur before this deadline expires.
 Failure displays `ERROR: Map failed to load` and prevents drawing and goal submission until RViz is reloaded. 
 The control buttons retain the enabled-state behavior defined in Section 4. 
 Localization, which is initiated by the user, is not included in the 60 second deadline.
@@ -261,9 +265,34 @@ When the user has connected RosEtch to the robot's RaspberryPi via SSH, the user
 available maps from the dropdown menu and then be able to select their desired map. Selection of the desired map will then
 initiate the SSH call of the navigation program with the selected map appended as the map parameter. 
 
-Before accepting a map selection, RosEtch checks whether the configured navigation action server or map-parameter 
-service is already available. If a previous navigation interface is found to still be running, the user is notified to
-reboot the robot and restart RosEtch.
+After SSH authentication and container verification, RosEtch recovers a recorded, abandoned RosEtch session
+before enabling map selection. Recovery uses only that session's recorded UUID and requires the cleanup
+confirmation defined below. It then waits up to 15 seconds for both the configured navigation action server
+and map-parameter service to disappear. Failure to confirm cleanup or disappearance blocks map selection
+and instructs the user to reboot the robot and restart RosEtch.
+
+Navigation with unknown ownership is never terminated automatically. Without an abandoned session record,
+an already available navigation action server or map-parameter service blocks connection completion and
+requires a reboot. Before accepting a map selection, RosEtch checks these interfaces again.
+
+Session ownership is stored only on the workstation, under the Qt GenericDataLocation's
+`rosetch/sessions` directory (`$XDG_DATA_HOME/rosetch/sessions`, normally
+`~/.local/share/rosetch/sessions`). The private journal is keyed by the verified SSH host-key SHA-256
+fingerprint and container name. It records a canonical UUID without braces, the container control/execution
+settings, and the cleanup phase; it contains no SSH password. A per-target process lock is held from
+authenticated connection through worker destruction. A living owner is never evicted because of lock age.
+An abandoned lock can be reclaimed only after its owning process has exited. Different execution settings
+cannot bypass the same target's lock, and a mismatched or malformed record blocks recovery.
+
+The version 2 journal is atomically committed with phase `launching` before issuing the navigation launch.
+Only a successful return from the detached launch command, followed by an atomic journal commit, changes
+the phase to `running`. If either step fails or is interrupted, tagged processes are still eligible for
+best-effort cleanup, but cleanup cannot retire the journal or enable map selection: an empty process scan
+cannot rule out a detached exec that has not started yet. The operator must reboot the robot and archive
+the record using the procedure below. Version 1 `running` records are treated as unacknowledged launches;
+version 1 cleanup confirmations are treated as unresolved because they did not establish launch completion.
+No prior session is inferred from another process's environment or from an available ROS interface.
+Sessions owned by another active client remain untouched.
 
 Normal Qt application exit and destruction of the last shared runtime initiate shutdown, including best-effort action
 cancellation and remote session cleanup. In case of failed or incomplete startups, cleanup is also initiated to
@@ -273,8 +302,12 @@ ROS context pre-shutdown shall also initiate remote session cleanup when shutdow
 terminal Ctrl+C, or SIGTERM. This cleanup shall not depend on Qt subsequently emitting its application-exit signal.
 
 Concurrent ROS and Qt shutdown requests shall share one synchronized cleanup operation. 
+Shutdown shall close drawing and goal admission before cleanup begins, disable connection, map, and route
+controls, and prevent readiness refreshes from reopening admission. Goal submission and shutdown admission
+shall be synchronized across the GUI and ROS signal threads. A goal accepted after shutdown begins shall
+receive best-effort cancellation when its handle arrives. GUI-owned state and timer updates remain on the GUI thread.
 The console shall identify the session when cleanup starts and report whether cleanup was confirmed or failed. 
-Cleanup shall affect only processes carrying the exact `ROSETCH_SESSION_ID` belonging to the RosEtch session. 
+Cleanup shall affect only processes carrying the exact `ROSETCH_SESSION_ID` belonging to the current or recorded abandoned RosEtch session.
 Factory bringup and unrelated processes shall remain running. Broad ROS termination scripts shall not be used 
 for RosEtch session cleanup.
 
@@ -284,9 +317,16 @@ entry and recheck ownership immediately before signaling each process.
 
 Cleanup applies SIGINT for up to six seconds, SIGTERM for up to two seconds, 
 and SIGKILL for up to one second, one after the other and polling for a termination every 0.05 seconds to confirm. 
-Cleanup is confirmed only when the remote command exits with status zero and returns a complete newline-terminated 
-line equal to `ROSETCH_STOPPED=<uuid>`. Cleanup is attempted once per session; subsequent calls return the recorded
-outcome. Lost connectivity or forced termination may prevent confirmation
+Cleanup is confirmed only for an acknowledged launch, when the remote command exits with status zero and returns a complete newline-terminated
+line equal to `ROSETCH_STOPPED=<uuid>`. An unacknowledged launch retains an unresolved record even if that remote command succeeds.
+Cleanup is attempted once per session; subsequent calls return the recorded
+outcome. The attempt is atomically recorded before signaling, and its outcome is persisted before a confirmed
+record is removed. Failed cleanup, a crash during cleanup, or an outcome that could not be persisted leaves
+an unresolved record and blocks map selection across restarts; no second remote cleanup attempt is issued.
+After closing all RosEtch clients and verifying that a robot reboot stopped the old session, the operator
+may archive the affected journal record and reconnect. Lost connectivity or forced termination can prevent
+confirmation; automatic recovery that permits a new session is limited to a valid abandoned journal with an
+acknowledged launch and no previous cleanup attempt.
 
 ```bash
 ros2 launch /home/ubuntu/ros2_ws/src/navigation/launch/include/bringup.launch.py \
@@ -435,7 +475,7 @@ Factory bringup remains running throughout a RosEtch session as it supplies the 
 drivers, sensors, raw odometry, EKF state estimation, and associated robot transforms.
 
 The supplied RViz configuration uses map as both the fixed frame and the view target frame. 
-The robot position indicator displays `/amcl_pose` through RViz’s standard PoseWithCovariance display. 
+The robot position indicator displays `/amcl_pose` through RViz’s standard `PoseWithCovariance` display.
 RosEtch does not independently estimate the displayed robot pose.
 
 RosEtch starts only the additional map-server, AMCL, and Nav2 components required for its
@@ -484,6 +524,14 @@ Acceptance checks shall establish that:
 
   - Estimated heading changes agree with measured physical turns, and laser observations align with mapped stationary features.
 
+  - The robot is following the waypoints in accordinance with the default Humble tree's configuration (pruning) and Nav2's replanning and obstacle avoidance behaviors
+
+  - A route has successfully been completed (arrival of final goal and terminal `SUCCEEDED` result).
+
+  - A route has been cancelled.
+
+  - Upon termination, the navigation session is cleaned up.
+
 These are deployment acceptance checks. They are not additional automatic readiness checks implemented by the current client. 
 Message reception, an available publisher, or successful readiness validation does not independently establish
 localization accuracy or successful route traversal.
@@ -507,7 +555,7 @@ subsequent AMCL confirmation, and a current `map` to `base_footprint` transform.
 The RosEtch RViz panel contains: the connection form (for SSH connection to the MentorPi), a `Connect to Pi`
 button, the `Saved map` dropdown selector, a row containing the `Start`/`Stop`/`Reset` button row, and a status
 indicator (drawing, navigation, etc.) Until a map is selected, Start, Stop, and Reset are disabled. After selection,
-all three buttons remain enabled regardless of readiness or route execution state. Their handlers enforce the permitted
+all three buttons remain enabled regardless of readiness or route execution state until shutdown disables them. Their handlers enforce the permitted
 operations described below. A mouse click that is ineligible produces no corresponding navigation or reset operation.
 
 Drawing requires navigation readiness and an empty route state. Start submits a finalized route only when readiness has been
@@ -676,10 +724,11 @@ own map display.
 Map selection cannot be changed once a map has been selected. 
 
 Local steady clock receipt of a valid initial pose message starts a 10 second confirmation window and clears
-and previous localization confirmation. An AMCL pose confirms localization only upon receipt at or after that 
+and previous localization confirmation. An AMCL pose confirms localization upon receipt of an update from `/amcl_pose`  at or after that
 initial pose receipt and no later than the deadline. Its timestamp and the time at the ROS workstation must not
 differ by more than 10 seconds in either direction, and its scan timestamp may precede the initial pose message timestamp.
 Successful AMCL confirmation is latched until another valid initial-pose submission or a new runtime session clears it.
+
 
 Map-to-base TF validation requires finite translation, a quaternion squared norm within 0.001 of one, and an absolute timestamp 
 difference from workstation ROS time no greater than 10 seconds. This bound applies to timestamps in either direction.
@@ -728,8 +777,8 @@ execute a RosEtch route.
 | --- | --- | --- | --- |
 | Empty or drawing | No submission | No cancellation | No reset |
 | Invalid drawing | No submission | No cancellation | Clear route |
-| Finalized | Submit when navigation is ready| No cancellation | Clear route |
-| Submission pending | No submission | Record cancellation request | No reset |
+| Finalized | Submit when navigation is ready. | No cancellation | Clear route |
+| Submission pending | No submission | Record cancellation request, send upon arrival of goal handle. | No reset |
 | Active | No submission | Request cancellation | No reset |
 | Cancellation in progress | No submission | No further cancellation | No reset |
 | Canceled, succeeded, rejected, or aborted | No submission | No cancellation | Clear route |
@@ -741,8 +790,9 @@ cancellation is initiated and it ends when a terminal action is reported. Upon e
 `Execution unknown` and new submissions and Rest remain ineligible.
 
 A successful cancellation response can only be confirmed with a terminal `CANCELED` result and other 
-terminal results are reported according to their actual status. If cacnellation is rejected whilst a 
-goal is still active, new submissions and Reset remain ineligible.
+terminal results are reported according to their actual status. If cancellation is rejected whilst a
+goal is still active, new submissions and Reset remain ineligible. Upon receipt of `ERROR_GOAL_TERMINATED` and
+`ERROR_UNKNOWN_GOAL_ID`, result recovery is triggered whilst Reset is locked until execution is resolved.
 
 Goal submission and acceptance also has a deadline of 10 seconds beginning once a goal is 
 submitted and it ends once the goal is accepted or denied. If the goal is neither accepted nor
@@ -756,12 +806,21 @@ action result before allowing Reset or a new route.
 
 SSH failure prevents further remote discovery or startup operations while leaving functioning ROS controls 
 available. Three consecutive unanswered BT Navigator lifecycle requests, each with a two-second reply deadline,
-declare communication lost and place unresolved execution in `Execution unknown`.
+declare communication lost and place unresolved execution in `Execution unknown`. If communication is lost between
+the robot and RosEtch, any existing navigation session may continue until the robot reaches its goal.
 
-Recovery is attempted only in `Execution unknown`, with a retained goal handle, an available action server, 
-and communication no longer marked lost. RosEtch queries `<navigation_action>/_action/get_result` using the 
-retained UUID and keeps one request outstanding. This result request has a 30 second deadline and is not expired 
-by the ordinary two-second probe deadline.
+Action-result recovery is attempted only in `Execution unknown`, with a retained goal handle, an available
+action server, and communication no longer marked lost. RosEtch queries
+`<navigation_action>/_action/get_result` using the retained UUID and keeps one recovery request outstanding.
+Each result request has its own 30-second steady-clock deadline and is not expired by the ordinary
+two-second probe deadline. If it expires without a reply, recovery may issue another request while execution
+remains unresolved and recovery conditions still hold.
+
+If the ten-second acceptance deadline expires without a goal handle, RosEtch waits another thirty seconds
+for a late acceptance response. At forty seconds after submission, if no handle has arrived, the panel
+displays `Execution unknown` with instructions to reboot the robot and restart RosEtch. Reset and
+resubmission remain locked. A late acceptance or rejection, or a terminal result, can still resolve the
+execution; receiving a late handle removes the missing-handle warning and permits UUID-based result recovery.
 
 Successful navigation displays `Route completed! Reset to start again`. The buttons remain enabled, 
 but Start and Stop perform no further operation. Reset clears the drawing, waypoints, goal data, 

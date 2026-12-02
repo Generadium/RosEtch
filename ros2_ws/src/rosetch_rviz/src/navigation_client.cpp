@@ -1,6 +1,7 @@
 #include "rosetch_rviz/navigation_client.hpp"
 #include <QDir>
 #include <QMetaObject>
+#include <QThread>
 #include <action_msgs/msg/goal_status.hpp>
 #include <lifecycle_msgs/msg/state.hpp>
 #include <rcl_interfaces/msg/parameter_type.hpp>
@@ -36,7 +37,7 @@ NavigationClient::NavigationClient(const Config &config, RouteModel &model) : co
   initial_sub_ = node_->create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(config.initial_pose_topic.toStdString(), rclcpp::QoS(10).reliable().durability_volatile(), [this](geometry_msgs::msg::PoseWithCovarianceStamped::SharedPtr pose) {
     const auto receipt = SteadyClock::now();
     gui(this, [this, pose, receipt] {
-      if (!startup_requested_ || !validPose(*pose, config_.map_frame)) return;
+      if (stopping() || !startup_requested_ || !validPose(*pose, config_.map_frame)) return;
       initial_receipt_ = receipt; initial_received_ = true; localized_ = false;
       if (amcl_update_->service_is_ready()) {
         auto request = std::make_shared<std_srvs::srv::Empty::Request>();
@@ -50,6 +51,7 @@ NavigationClient::NavigationClient(const Config &config, RouteModel &model) : co
   amcl_sub_ = node_->create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(config.amcl_pose_topic.toStdString(), rclcpp::QoS(10).best_effort().durability_volatile(), [this](geometry_msgs::msg::PoseWithCovarianceStamped::SharedPtr pose) {
     const auto receipt = SteadyClock::now(); const auto ros_now = node_->now().nanoseconds();
     gui(this, [this, pose, receipt, ros_now] {
+      if (stopping()) return;
       if (initial_received_ && receipt >= initial_receipt_ && receipt <= initial_receipt_ + std::chrono::seconds(10) &&
           validPose(*pose, config_.map_frame) && timestampNear(pose->header.stamp, ros_now)) localized_ = true;
       refresh();
@@ -63,11 +65,17 @@ NavigationClient::NavigationClient(const Config &config, RouteModel &model) : co
   timer_.start(100);
   executor_.add_node(node_);
   executor_thread_ = std::thread([this] {
-    try { executor_.spin(); } catch (const std::exception &e) { RCLCPP_ERROR(node_->get_logger(), "ROS executor: %s", e.what()); }
+    try {
+      const auto context = node_->get_node_base_interface()->get_context();
+      // cancel() may precede this thread's first spin. Keep an independent exit
+      // condition and a bounded wait so that early cancellation cannot be lost.
+      while (!executor_stopping_ && rclcpp::ok(context))
+        executor_.spin_once(std::chrono::milliseconds(100));
+    } catch (const std::exception &e) { RCLCPP_ERROR(node_->get_logger(), "ROS executor: %s", e.what()); }
   });
 }
 NavigationClient::~NavigationClient() {
-  timer_.stop(); bestEffortCancel(); executor_.cancel();
+  shutdown(); timer_.stop(); executor_stopping_ = true; executor_.cancel();
   if (executor_thread_.joinable()) executor_thread_.join();
 }
 bool NavigationClient::validPose(const geometry_msgs::msg::PoseWithCovarianceStamped &p, const QString &frame) {
@@ -76,7 +84,7 @@ bool NavigationClient::validPose(const geometry_msgs::msg::PoseWithCovarianceSta
   return true;
 }
 bool NavigationClient::selectMap(const QString &yaml) {
-  if (startup_requested_ || yaml.isEmpty()) return false;
+  if (stopping() || startup_requested_ || previous_check_pending_ || yaml.isEmpty()) return false;
   if (action_->action_server_is_ready() || parameters_->service_is_ready()) {
     notice_ = "Previous navigation interface is running. Reboot the robot and restart RosEtch."; emit changed(); return false;
   }
@@ -84,7 +92,14 @@ bool NavigationClient::selectMap(const QString &yaml) {
   selection_ros_ns_ = node_->now().nanoseconds(); startup_deadline_ = SteadyClock::now() + std::chrono::seconds(60);
   localized_ = initial_received_ = false; notice_.clear(); refresh(); return true;
 }
-void NavigationClient::startupFinished(bool ok) { startup_ack_ = ok; if (!ok) failStartup(); refresh(); }
+void NavigationClient::checkPreviousNavigation(bool recovered_session) {
+  if (stopping()) return;
+  previous_check_pending_ = true;
+  previous_check_deadline_ = SteadyClock::now() + std::chrono::seconds(recovered_session ? 15 : 0);
+  notice_ = "Waiting for previous navigation interfaces to disappear";
+  refresh();
+}
+void NavigationClient::startupFinished(bool ok) { if (stopping()) return; startup_ack_ = ok; if (!ok) failStartup(); refresh(); }
 void NavigationClient::failStartup() {
   if (startup_failed_) return;
   startup_failed_ = true; model_.ready = false; notice_ = "ERROR: Map failed to load"; emit cleanupRequested();
@@ -149,18 +164,28 @@ void NavigationClient::probeParameters(SteadyTime now) {
   } catch (const std::exception &) {}
 }
 void NavigationClient::refresh() {
-  if (!rclcpp::ok(node_->get_node_base_interface()->get_context())) { model_.ready = false; emit changed(); return; }
+  if (stopping() || !rclcpp::ok(node_->get_node_base_interface()->get_context())) { model_.ready = false; emit changed(); return; }
   const auto now = SteadyClock::now();
   model_.execution.tick(now);
   server_available_ = action_->action_server_is_ready();
+  if (previous_check_pending_) {
+    const bool clear = !server_available_ && !parameters_->service_is_ready();
+    if (clear || now >= previous_check_deadline_) {
+      previous_check_pending_ = false;
+      notice_ = clear ? QString() : "Previous navigation interface is running. Reboot the robot and restart RosEtch.";
+      emit previousNavigationChecked(clear);
+    }
+  }
   if (startup_requested_ && !startup_failed_) {
     probeLifecycle(now); probeParameters(now); tf_valid_ = transformValid();
-    const bool infrastructure = startup_ack_ && selectedMapLoaded() && server_available_ && !communication_lost_ && tf_valid_ && probes_[0].active && probes_[1].active && probes_[2].active;
+    // Manual localization may supply map-to-base TF after the startup deadline.
+    // Only map verification and navigation infrastructure belong to that deadline.
+    const bool infrastructure = startup_ack_ && selectedMapLoaded() && server_available_ && !communication_lost_ && probes_[0].active && probes_[1].active && probes_[2].active;
     if (!startup_complete_) {
       if (now >= startup_deadline_) failStartup();
       else if (infrastructure) startup_complete_ = true;
     }
-    model_.ready = startup_complete_ && !startup_failed_ && infrastructure && localized_;
+    model_.ready = startup_complete_ && !startup_failed_ && infrastructure && localized_ && tf_valid_;
   } else model_.ready = false;
   if (communication_lost_ && model_.execution.unresolved()) model_.execution.state = RouteState::Unknown;
   if (!model_.ready && model_.execution.state == RouteState::Drawing) model_.invalidate("Navigation readiness lost during drawing");
@@ -168,8 +193,12 @@ void NavigationClient::refresh() {
 }
 void NavigationClient::start() {
   refresh();
-  if (!model_.ready || model_.execution.state != RouteState::Finalized || !map_) return;
+  if (stopping() || !model_.ready || model_.execution.state != RouteState::Finalized || !map_) return;
   if (!model_.revalidate(*map_) || model_.finalized.size() < 2) return;
+  // Revalidation emits GUI signals, which may initiate shutdown. Admit the send
+  // only afterward, and serialize it with the final shutdown cancellation.
+  std::unique_lock<std::mutex> admission(admission_mutex_);
+  if (stopping()) return;
   Action::Goal goal; goal.poses = model_.finalized; goal.behavior_tree = "";
   const auto stamp = node_->now();
   for (auto &pose : goal.poses) { pose.header.frame_id = config_.map_frame.toStdString(); pose.header.stamp = stamp; }
@@ -179,6 +208,8 @@ void NavigationClient::start() {
   rclcpp_action::Client<Action>::SendGoalOptions options;
   options.goal_response_callback = [this, generation](GoalHandle::SharedPtr handle) {
     { std::lock_guard<std::mutex> lock(handle_mutex_); goal_handle_ = handle; }
+    // Shutdown may have run before this pending goal acquired a handle.
+    if (stopping() && handle) bestEffortCancel();
     gui(this, [this, generation, handle] {
       if (generation != goal_generation_) return;
       model_.execution.accepted(static_cast<bool>(handle));
@@ -201,9 +232,11 @@ void NavigationClient::start() {
   };
   try { action_->async_send_goal(goal, options); }
   catch (const std::exception &e) { model_.execution.state = RouteState::Unknown; notice_ = QString("Execution unknown: %1").arg(e.what()); }
+  admission.unlock();
   emit changed();
 }
 void NavigationClient::stop() {
+  if (stopping()) return;
   GoalHandle::SharedPtr handle;
   { std::lock_guard<std::mutex> lock(handle_mutex_); handle = goal_handle_; }
   if (!model_.execution.stop(SteadyClock::now(), static_cast<bool>(handle), action_->action_server_is_ready())) { emit changed(); return; }
@@ -247,10 +280,24 @@ void NavigationClient::recover(SteadyTime now) {
   } catch (const std::exception &) { p.pending = false; }
 }
 void NavigationClient::reset() {
+  if (stopping()) return;
   if (!model_.reset()) return;
   ++goal_generation_; { std::lock_guard<std::mutex> lock(handle_mutex_); goal_handle_.reset(); }
   if (result_probe_.pending) result_client_->remove_pending_request(result_probe_.id);
   result_probe_ = Probe{}; notice_.clear(); feedback_.clear(); emit changed();
+}
+void NavigationClient::shutdown() {
+  {
+    std::lock_guard<std::mutex> admission(admission_mutex_);
+    if (stopping()) return;
+    model_.shutdown();
+    bestEffortCancel();
+  }
+  // ROS pre-shutdown runs on its signal thread. Close admission immediately,
+  // without waiting for GUI events, then update GUI-owned state on its thread.
+  auto finish = [this] { timer_.stop(); model_.ready = false; emit changed(); };
+  if (QThread::currentThread() == thread()) finish();
+  else gui(this, std::move(finish));
 }
 void NavigationClient::bestEffortCancel() {
   GoalHandle::SharedPtr handle;
@@ -268,7 +315,10 @@ void NavigationClient::publishMarker() {
   marker_pub_->publish(marker);
 }
 QString NavigationClient::status() const {
+  if (stopping()) return "Shutting down";
   if (startup_failed_) return "ERROR: Map failed to load";
+  // An earlier send error must not hide the missing-handle restart instructions.
+  if (model_.execution.awaitingHandleExpired(SteadyClock::now())) return QString::fromStdString(model_.execution.status());
   if (!notice_.isEmpty()) return notice_;
   if (model_.execution.state != RouteState::Empty) {
     if (!model_.error.isEmpty()) return model_.error;

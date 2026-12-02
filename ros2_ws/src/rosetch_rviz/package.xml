@@ -13,7 +13,7 @@
   <depend>rcl_interfaces</depend><depend>lifecycle_msgs</depend><depend>action_msgs</depend>
   <depend>std_srvs</depend><depend>tf2</depend><depend>tf2_ros</depend>
   <depend>qtbase5-dev</depend><depend>libssh-dev</depend>
-  <build_depend>pkg-config</build_depend>
+  <depend>pkg-config</depend>
   <exec_depend>rviz2</exec_depend>
   <test_depend>ament_cmake_gtest</test_depend>
   <export><build_type>ament_cmake</build_type></export>
